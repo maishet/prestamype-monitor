@@ -18,6 +18,7 @@ import {
 } from "../browser/errors.js";
 import type {
   MonitorRepository,
+  OpportunityDetailPolicy,
   Notifier,
   OpportunitySource,
 } from "./ports.js";
@@ -201,9 +202,7 @@ export async function runMonitor(
     let blacklistEntries = [...persistedBlacklist, ...detectedEntries];
     // Opportunities are intentionally scanned first. A cached portfolio is
     // sufficient for scoring and detail policy until the weekly refresh runs.
-    const candidates = await source.listEligibleOpportunities(
-      dependencies.config,
-      fingerprints,
+    const detailPolicy: OpportunityDetailPolicy | undefined =
       cachedPortfolio === undefined
         ? undefined
         : {
@@ -227,7 +226,11 @@ export async function runMonitor(
                 },
                 { debtorHistory: false, supplierHistory: true },
               ),
-          },
+          };
+    const candidates = await source.listEligibleOpportunities(
+      dependencies.config,
+      fingerprints,
+      detailPolicy,
     );
     if (refreshPortfolio) {
       let portfolioRefreshed = false;
@@ -317,10 +320,15 @@ export async function runMonitor(
           visibleFingerprint: opportunityFingerprint(opportunity),
           detailCheckedAt,
           alerted,
+          // A tab the detail policy skipped on purpose is not missing: the
+          // auction cannot reach review whatever it holds. Counting it as
+          // incomplete reopened every such panel on every scan, forever.
           detailIncomplete:
             !alerted &&
-            (opportunity.debtorHistory === null ||
-              opportunity.supplierHistory === null),
+            ((opportunity.debtorHistory === null &&
+              (detailPolicy?.needsDebtor(opportunity) ?? true)) ||
+              (opportunity.supplierHistory === null &&
+                (detailPolicy?.needsSupplier(opportunity) ?? true))),
         });
       if (evaluation.decision === "IGNORE") {
         await save();

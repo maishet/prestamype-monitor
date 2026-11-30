@@ -440,6 +440,69 @@ describe("runMonitor", () => {
     );
   });
 
+  it("does not mark histories the detail policy skipped on purpose for a retry", async () => {
+    const context = setup({
+      evaluation: {
+        decision: "IGNORE",
+        score: 40,
+        components: {},
+        reasons: ["below threshold"],
+        warnings: ["Debtor history is unavailable"],
+      },
+    });
+    context.dependencies.cachedPortfolio = {
+      snapshot: portfolio,
+      refreshedAt: "2026-08-27T11:00:00.000Z",
+    };
+    // A blacklisted debtor can never reach review, so the scan skips its tabs.
+    vi.mocked(context.repository.getBlacklist).mockResolvedValue([
+      {
+        taxId: null,
+        normalizedName: "PAGADOR SAC",
+        reason: "Cobranza",
+        source: "manual",
+        createdAt: "2026-09-14T00:00:00.000Z",
+      },
+    ]);
+    await runMonitor(context.dependencies, {
+      owner: "run",
+      lockTtlSeconds: 60,
+      alertLeaseSeconds: 30,
+    });
+    // Flagging it incomplete reopened its panel on every scan, forever.
+    expect(context.repository.saveOpportunity).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({ alerted: false, detailIncomplete: false }),
+    );
+  });
+
+  it("still marks histories the detail policy wanted but did not get", async () => {
+    const context = setup({
+      evaluation: {
+        decision: "IGNORE",
+        score: 40,
+        components: {},
+        reasons: ["below threshold"],
+        warnings: ["Debtor history is unavailable"],
+      },
+    });
+    context.dependencies.cachedPortfolio = {
+      snapshot: portfolio,
+      refreshedAt: "2026-08-27T11:00:00.000Z",
+    };
+    await runMonitor(context.dependencies, {
+      owner: "run",
+      lockTtlSeconds: 60,
+      alertLeaseSeconds: 30,
+    });
+    expect(context.repository.saveOpportunity).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({ alerted: false, detailIncomplete: true }),
+    );
+  });
+
   it("records an alert it did not send because the key was already taken", async () => {
     const context = setup();
     vi.mocked(context.repository.claimAlert).mockResolvedValue(false);
