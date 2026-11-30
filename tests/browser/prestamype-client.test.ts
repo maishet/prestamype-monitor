@@ -13,6 +13,7 @@ import {
   rowRisk,
   shouldBlockResource,
   type BrowserLauncher,
+  type DialogLike,
   type LocatorLike,
   type PageLike,
   reapBrowserProcesses,
@@ -315,6 +316,36 @@ describe("row identity", () => {
 });
 
 describe("PrestamypeClient scan", () => {
+  it("accepts beforeunload so reopening the board is never cancelled", async () => {
+    const fake = createFakePage();
+    let handler: ((dialog: DialogLike) => void) | undefined;
+    fake.page.on = (_event, listener) => {
+      handler = listener;
+    };
+    const client = createClient(fake.page);
+    try {
+      client.beginScan();
+      await client.listEligibleOpportunities(config, {});
+      expect(handler).toBeDefined();
+      const dialog = (type: string) => ({
+        type: () => type,
+        accept: vi.fn(async () => undefined),
+        dismiss: vi.fn(async () => undefined),
+      });
+      const leave = dialog("beforeunload");
+      handler!(leave);
+      expect(leave.accept).toHaveBeenCalledOnce();
+      expect(leave.dismiss).not.toHaveBeenCalled();
+      // Any other prompt keeps Playwright's default: never confirm it.
+      const confirm = dialog("confirm");
+      handler!(confirm);
+      expect(confirm.dismiss).toHaveBeenCalledOnce();
+      expect(confirm.accept).not.toHaveBeenCalled();
+    } finally {
+      await client.close();
+    }
+  });
+
   it.each([
     ["CAPTCHA", true],
     ["Inicia sesión", true],

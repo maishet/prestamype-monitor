@@ -98,6 +98,14 @@ export function opportunityIndexSortKey(
     /^\d{4}-\d{2}-\d{2}/.exec(opportunity.closesAt ?? "")?.[0] ?? "0000-00-00";
   return `C#${date}#${opportunity.id}`;
 }
+function limaDate(now: Date): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Lima",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(now);
+}
 const SAFE_AWS_ERROR_NAMES = new Set([
   "AbortError",
   "AccessDeniedException",
@@ -465,58 +473,85 @@ export class DynamoRepository implements MonitorRepository, SessionStore {
     }
   }
 
+  /**
+   * Only auctions the board can still show need a fingerprint: ones closing
+   * yesterday (Lima) or later, plus the few with an unknown close date. Reading
+   * the whole index every scan grew past what its small provisioned read
+   * budget refills between ticks and throttled the scan.
+   */
   async getOpportunityFingerprints(): Promise<
     Readonly<Record<string, OpportunityFingerprintRecord>>
   > {
     try {
       const fingerprints: Record<string, OpportunityFingerprintRecord> =
         Object.create(null) as Record<string, OpportunityFingerprintRecord>;
-      let exclusiveStartKey: Record<string, unknown> | undefined;
-      let pageCount = 0;
-      do {
-        if (++pageCount > MAX_READ_PAGES) throw invalidInput();
-        const result = await this.#send(
-          new QueryCommand({
-            TableName: this.#tableName,
-            IndexName: this.#opportunityIndexName,
-            KeyConditionExpression: "GSI1PK = :opportunity",
-            ExpressionAttributeValues: { ":opportunity": "OPPORTUNITY" },
-            ProjectionExpression:
-              "id, visibleFingerprint, detailCheckedAt, alerted, detailIncomplete, opportunity.debtorHistory, opportunity.supplierHistory",
-            ...(exclusiveStartKey === undefined
-              ? {}
-              : { ExclusiveStartKey: exclusiveStartKey }),
-          }),
-        );
-        for (const item of outputItems(result)) {
-          if (
-            typeof item.id === "string" &&
-            typeof item.visibleFingerprint === "string" &&
-            typeof item.detailCheckedAt === "string"
-          ) {
-            const fingerprint: OpportunityFingerprintRecord = {
-              visibleFingerprint: item.visibleFingerprint,
-              detailCheckedAt: item.detailCheckedAt,
-              // Absent on every record written before this field existed, which
-              // reads as "not alerted" and simply costs one more detail read.
-              alerted: item.alerted === true,
-            };
-            const storedOpportunity = record(item.opportunity);
-            if (
-              item.detailIncomplete === true ||
-              storedOpportunity?.debtorHistory === null ||
-              storedOpportunity?.supplierHistory === null
-            )
-              fingerprint.detailIncomplete = true;
-            fingerprints[item.id] = fingerprint;
-          }
-        }
-        exclusiveStartKey = record(record(result)?.LastEvaluatedKey);
-      } while (exclusiveStartKey !== undefined);
+      const yesterday = new Date(this.#clock().getTime() - 86_400_000);
+      await this.#collectFingerprints(
+        fingerprints,
+        "GSI1PK = :opportunity AND GSI1SK BETWEEN :from AND :to",
+        { ":from": `C#${limaDate(yesterday)}`, ":to": "C#9999" },
+      );
+      await this.#collectFingerprints(
+        fingerprints,
+        "GSI1PK = :opportunity AND begins_with(GSI1SK, :unknown)",
+        { ":unknown": "C#0000-00-00#" },
+      );
       return fingerprints;
     } catch (error) {
       return wrap(error);
     }
+  }
+
+  async #collectFingerprints(
+    fingerprints: Record<string, OpportunityFingerprintRecord>,
+    keyCondition: string,
+    values: Record<string, string>,
+  ): Promise<void> {
+    let exclusiveStartKey: Record<string, unknown> | undefined;
+    let pageCount = 0;
+    do {
+      if (++pageCount > MAX_READ_PAGES) throw invalidInput();
+      const result = await this.#send(
+        new QueryCommand({
+          TableName: this.#tableName,
+          IndexName: this.#opportunityIndexName,
+          KeyConditionExpression: keyCondition,
+          ExpressionAttributeValues: {
+            ":opportunity": "OPPORTUNITY",
+            ...values,
+          },
+          ProjectionExpression:
+            "id, visibleFingerprint, detailCheckedAt, alerted, detailIncomplete, opportunity.debtorHistory, opportunity.supplierHistory",
+          ...(exclusiveStartKey === undefined
+            ? {}
+            : { ExclusiveStartKey: exclusiveStartKey }),
+        }),
+      );
+      for (const item of outputItems(result)) {
+        if (
+          typeof item.id === "string" &&
+          typeof item.visibleFingerprint === "string" &&
+          typeof item.detailCheckedAt === "string"
+        ) {
+          const fingerprint: OpportunityFingerprintRecord = {
+            visibleFingerprint: item.visibleFingerprint,
+            detailCheckedAt: item.detailCheckedAt,
+            // Absent on every record written before this field existed, which
+            // reads as "not alerted" and simply costs one more detail read.
+            alerted: item.alerted === true,
+          };
+          const storedOpportunity = record(item.opportunity);
+          if (
+            item.detailIncomplete === true ||
+            storedOpportunity?.debtorHistory === null ||
+            storedOpportunity?.supplierHistory === null
+          )
+            fingerprint.detailIncomplete = true;
+          fingerprints[item.id] = fingerprint;
+        }
+      }
+      exclusiveStartKey = record(record(result)?.LastEvaluatedKey);
+    } while (exclusiveStartKey !== undefined);
   }
 
   async saveOpportunity(

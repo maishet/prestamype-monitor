@@ -138,6 +138,13 @@ export interface PageLike {
   ): Promise<void>;
   setDefaultNavigationTimeout(timeoutMs: number): void;
   setDefaultTimeout?(timeoutMs: number): void;
+  on?(event: "dialog", handler: (dialog: DialogLike) => void): void;
+}
+
+export interface DialogLike {
+  type(): string;
+  accept(): Promise<void>;
+  dismiss(): Promise<void>;
 }
 
 export interface BrowserContextLike {
@@ -1413,6 +1420,17 @@ export class PrestamypeClient implements OpportunitySource {
       this.assertInitializationOpen();
       this.page.setDefaultNavigationTimeout(12_000);
       this.page.setDefaultTimeout?.(12_000);
+      // Once the scan has clicked anything, the SPA's beforeunload prompt can
+      // fire on the next navigation. Playwright dismisses unhandled dialogs,
+      // which cancels that navigation and left reopening the board hanging
+      // until goto timed out. Leaving the page is always what we want.
+      this.page.on?.("dialog", (dialog) => {
+        const leave = dialog.type() === "beforeunload";
+        if (leave) console.info("Accepted beforeunload prompt");
+        void (leave ? dialog.accept() : dialog.dismiss()).catch(
+          () => undefined,
+        );
+      });
       await this.page.route("**/*", async (route, request) => {
         const routeDeadline = this.now() + 12_000;
         const blocked = shouldBlockResource(

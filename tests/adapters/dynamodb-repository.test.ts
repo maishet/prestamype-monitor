@@ -378,7 +378,12 @@ describe("DynamoRepository", () => {
       },
       { Items: [] },
     );
-    const repository = new DynamoRepository({ client: aws, tableName });
+    const repository = new DynamoRepository({
+      client: aws,
+      tableName,
+      // 02:00 UTC is still the 30th in Lima, so "yesterday" is the 29th.
+      clock: () => new Date("2026-08-31T02:00:00Z"),
+    });
     await repository.saveOpportunity(opportunity, evaluation, {
       visibleFingerprint: "fp",
       detailCheckedAt: "2026-08-30T00:00:00.000Z",
@@ -410,8 +415,14 @@ describe("DynamoRepository", () => {
     expect(firstQuery).toBeInstanceOf(QueryCommand);
     expect((firstQuery as QueryCommand).input).toMatchObject({
       IndexName: "EntityTypeIndex",
-      KeyConditionExpression: "GSI1PK = :opportunity",
-      ExpressionAttributeValues: { ":opportunity": "OPPORTUNITY" },
+      // Only auctions the board can still show, never the whole index.
+      KeyConditionExpression:
+        "GSI1PK = :opportunity AND GSI1SK BETWEEN :from AND :to",
+      ExpressionAttributeValues: {
+        ":opportunity": "OPPORTUNITY",
+        ":from": "C#2026-08-29",
+        ":to": "C#9999",
+      },
     });
     expect(
       (aws.send.mock.calls[3]![0] as QueryCommand).input.ExclusiveStartKey,
@@ -419,6 +430,15 @@ describe("DynamoRepository", () => {
       PK: "OPPORTUNITY#opp-1",
       SK: "OPPORTUNITY#opp-1",
     });
+    expect((aws.send.mock.calls[4]![0] as QueryCommand).input).toMatchObject({
+      KeyConditionExpression:
+        "GSI1PK = :opportunity AND begins_with(GSI1SK, :unknown)",
+      ExpressionAttributeValues: {
+        ":opportunity": "OPPORTUNITY",
+        ":unknown": "C#0000-00-00#",
+      },
+    });
+    expect(aws.send).toHaveBeenCalledTimes(5);
   });
 
   it("claims only absent or expired alerts, including expiry exactly at now", async () => {

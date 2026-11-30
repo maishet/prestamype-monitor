@@ -42,6 +42,9 @@ export interface ScanRuntimeConfig {
   readonly paused_until?: string | null;
   readonly pause_reason?: string | null;
   readonly rate_limit_count?: number;
+  /** Unexpected failures in a row; reset by the next successful scan. */
+  readonly runtime_failure_streak?: number;
+  readonly last_alerted_error?: unknown;
   readonly monitor: MonitorConfig;
   readonly costLimits: MonthlyCostLimits;
   readonly next_scan_at?: string;
@@ -252,8 +255,10 @@ function runIdFrom(context: LambdaContextLike): string {
   return id !== undefined && /^[A-Za-z0-9-]{1,128}$/.test(id) ? id : "unknown";
 }
 
-// The same unexpected failure every 2 minutes must not flood the admin chat.
+// The same unexpected failure every few minutes must not flood the admin chat.
 const REPEATED_ERROR_SILENCE_MS = 6 * 3_600_000;
+// Unexpected failures in a row before the admin chat hears about them.
+const RUNTIME_ALERT_AFTER_FAILURES = 3;
 
 function isRepeatedError(
   previous: unknown,
@@ -276,6 +281,7 @@ function runtimeAlertMessage(
   kind: RuntimeErrorKind,
   error: StoredRuntimeError,
   pausedUntil: unknown,
+  streak = 0,
 ): string {
   // HTML escaping would expand these past the 1,000-character outbox limit.
   const detail = error.message.replaceAll(/[<>&"']/gu, "").slice(0, 200);
@@ -313,7 +319,7 @@ function runtimeAlertMessage(
       return formatTechnicalAlert({
         type: "RUNTIME_ERROR",
         detectedAt: error.timestamp,
-        safeDetail: `${detail}\nEl monitor sigue activo y reintentará en el próximo ciclo. Este mismo error no se repetirá aquí durante 6 h.`,
+        safeDetail: `${detail}\nFallaron ${streak} escaneos seguidos. El monitor sigue activo y reintentará en el próximo ciclo. Este mismo error no se repetirá aquí durante 6 h.`,
       });
   }
 }
@@ -542,8 +548,15 @@ export function createScanHandler(dependencies: ScanHandlerDependencies) {
         await dependencies.store.incrementMonthlyUsage(monthOf(now), {
           scans: 1,
         });
-      if ((config.rate_limit_count ?? 0) !== 0)
-        await savePatch(config, { rate_limit_count: 0, pause_reason: null });
+      if (
+        (config.rate_limit_count ?? 0) !== 0 ||
+        (config.runtime_failure_streak ?? 0) !== 0
+      )
+        await savePatch(config, {
+          rate_limit_count: 0,
+          runtime_failure_streak: 0,
+          pause_reason: null,
+        });
     } catch (error) {
       if (isSpentContainer(error)) spentContainer = true;
       const kind = runtimeErrorKind(error);
@@ -582,15 +595,33 @@ export function createScanHandler(dependencies: ScanHandlerDependencies) {
           paused_until: "manual",
           pause_reason: kind,
         };
+      const streak =
+        kind === "RuntimeError" ? (current.runtime_failure_streak ?? 0) + 1 : 0;
+      if (kind === "RuntimeError")
+        patch = { ...patch, runtime_failure_streak: streak };
+      // A slow page or a throttled read clears up by the next tick on its own;
+      // only a failure that keeps happening is worth a message.
       const notify =
         current.pending_runtime_alert === undefined &&
-        !(kind === "RuntimeError" && isRepeatedError(current.last_error, savedError));
+        !(
+          kind === "RuntimeError" &&
+          (streak < RUNTIME_ALERT_AFTER_FAILURES ||
+            isRepeatedError(current.last_alerted_error, savedError))
+        );
       if (notify)
         patch = {
           ...patch,
+          ...(kind === "RuntimeError"
+            ? { last_alerted_error: savedError }
+            : {}),
           pending_runtime_alert: {
             key: `${kind}:${runId}`,
-            message: runtimeAlertMessage(kind, savedError, patch.paused_until),
+            message: runtimeAlertMessage(
+              kind,
+              savedError,
+              patch.paused_until,
+              streak,
+            ),
           } satisfies PendingRuntimeAlert,
         };
       await savePatch(current, patch);
@@ -774,7 +805,8 @@ export async function handler(
       tableName: requiredEnvironment("TABLE_NAME"),
     });
     const latest = await repository.loadConfig<ScanRuntimeConfig>();
-    const failure = latest?.last_error as Partial<StoredRuntimeError> | undefined;
+    const failure = latest?.last_error as
+      Partial<StoredRuntimeError> | undefined;
     message =
       typeof latest?.last_scan_at === "string" &&
       Date.parse(latest.last_scan_at) >= requestedAt

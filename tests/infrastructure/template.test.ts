@@ -134,7 +134,8 @@ describe("SAM infrastructure", () => {
           { AttributeName: "GSI1SK", KeyType: "RANGE" },
         ],
         Projection: { ProjectionType: "ALL" },
-        ProvisionedThroughput: { ReadCapacityUnits: 1, WriteCapacityUnits: 1 },
+        // 5 + 1 + 1 + 1 = 8 of the 25 RCU/WCU the free tier never charges for.
+        ProvisionedThroughput: { ReadCapacityUnits: 5, WriteCapacityUnits: 1 },
       },
     ]);
   });

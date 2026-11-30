@@ -480,7 +480,36 @@ describe("scan Lambda handler", () => {
     expect(f.config().pending_runtime_alert).toBeUndefined();
     expect(f.config().paused_until).toBe("manual");
   });
-  it("mutes a repeated unexpected error but reports a new one", async () => {
+  it("stays quiet about unexpected errors until three scans fail in a row", async () => {
+    const notifyDiagnostic = vi.fn<(message: string) => Promise<void>>(
+      async () => undefined,
+    );
+    const runMonitor = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("page.goto timeout"))
+      .mockRejectedValueOnce(new Error("page.goto timeout"))
+      .mockResolvedValueOnce({ acquired: true, evaluated: 0, alertsSent: 0 })
+      .mockRejectedValueOnce(new Error("throttled"))
+      .mockRejectedValueOnce(new Error("page.goto timeout"))
+      .mockRejectedValueOnce(new Error("network down"));
+    const f = fixture({ runMonitor, notifyDiagnostic });
+    const run = () =>
+      f.handler(EVENT, { getRemainingTimeInMillis: () => 30_000 });
+    await expect(run()).rejects.toThrow("Monitor invocation failed");
+    await expect(run()).rejects.toThrow("Monitor invocation failed");
+    // A good scan resets the streak, so two blips never add up to an alert.
+    await run();
+    expect(f.config().runtime_failure_streak).toBe(0);
+    await expect(run()).rejects.toThrow("Monitor invocation failed");
+    await expect(run()).rejects.toThrow("Monitor invocation failed");
+    expect(notifyDiagnostic).not.toHaveBeenCalled();
+    await expect(run()).rejects.toThrow("Monitor invocation failed");
+    expect(notifyDiagnostic).toHaveBeenCalledTimes(1);
+    const message = String(notifyDiagnostic.mock.calls[0]?.[0]);
+    expect(message).toContain("network down");
+    expect(message).toContain("Fallaron 3 escaneos seguidos");
+  });
+  it("mutes the same persistent unexpected error but reports a new one", async () => {
     const notifyDiagnostic = vi.fn<(message: string) => Promise<void>>(
       async () => undefined,
     );
@@ -488,13 +517,18 @@ describe("scan Lambda handler", () => {
       .fn()
       .mockRejectedValueOnce(new Error("browser crashed"))
       .mockRejectedValueOnce(new Error("browser crashed"))
+      .mockRejectedValueOnce(new Error("browser crashed"))
+      .mockRejectedValueOnce(new Error("browser crashed"))
       .mockRejectedValueOnce(new Error("network down"));
     const f = fixture({ runMonitor, notifyDiagnostic });
-    for (let run = 0; run < 3; run += 1)
+    for (let run = 0; run < 5; run += 1)
       await expect(
         f.handler(EVENT, { getRemainingTimeInMillis: () => 30_000 }),
       ).rejects.toThrow("Monitor invocation failed");
     expect(notifyDiagnostic).toHaveBeenCalledTimes(2);
+    expect(String(notifyDiagnostic.mock.calls[0]?.[0])).toContain(
+      "browser crashed",
+    );
     expect(String(notifyDiagnostic.mock.calls[1]?.[0])).toContain(
       "network down",
     );
@@ -508,9 +542,10 @@ describe("scan Lambda handler", () => {
         throw new Error("telegram");
       }),
     });
-    await expect(
-      f.handler(EVENT, { getRemainingTimeInMillis: () => 30_000 }),
-    ).rejects.toThrow("Monitor invocation failed");
+    for (let run = 0; run < 3; run += 1)
+      await expect(
+        f.handler(EVENT, { getRemainingTimeInMillis: () => 30_000 }),
+      ).rejects.toThrow("Monitor invocation failed");
     expect(f.config().pending_runtime_alert).toBeDefined();
   });
 });
