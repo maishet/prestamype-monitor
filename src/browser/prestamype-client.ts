@@ -479,7 +479,7 @@ export class PrestamypeClient implements OpportunitySource {
     deadline: number,
     detailPolicy?: OpportunityDetailPolicy,
   ): Promise<Opportunity[]> {
-    const page = await this.getPage(deadline);
+    let page = await this.getPage(deadline);
     await this.navigate(page, OPPORTUNITIES_PATH, deadline);
     await this.step("authenticate", () =>
       this.assertAuthenticated(page, deadline),
@@ -493,6 +493,7 @@ export class PrestamypeClient implements OpportunitySource {
       this.dismissOverlay(page, deadline),
     );
     const reopenBoard = async (): Promise<void> => {
+      page = await this.freshPage(deadline);
       await this.navigate(page, OPPORTUNITIES_PATH, deadline);
       await this.assertAuthenticated(page, deadline);
       await this.dismissOverlay(page, deadline);
@@ -1418,35 +1419,57 @@ export class PrestamypeClient implements OpportunitySource {
       this.context.setDefaultTimeout?.(12_000);
       this.page = await this.context.newPage();
       this.assertInitializationOpen();
-      this.page.setDefaultNavigationTimeout(12_000);
-      this.page.setDefaultTimeout?.(12_000);
-      // Once the scan has clicked anything, the SPA's beforeunload prompt can
-      // fire on the next navigation. Playwright dismisses unhandled dialogs,
-      // which cancels that navigation and left reopening the board hanging
-      // until goto timed out. Leaving the page is always what we want.
-      this.page.on?.("dialog", (dialog) => {
-        const leave = dialog.type() === "beforeunload";
-        if (leave) console.info("Accepted beforeunload prompt");
-        void (leave ? dialog.accept() : dialog.dismiss()).catch(
-          () => undefined,
-        );
-      });
-      await this.page.route("**/*", async (route, request) => {
-        const routeDeadline = this.now() + 12_000;
-        const blocked = shouldBlockResource(
-          request.resourceType(),
-          request.url(),
-        );
-        this.recordRequest(request.url(), request.resourceType(), blocked);
-        if (blocked) await this.withDeadline(route.abort(), routeDeadline);
-        else await this.withDeadline(route.continue(), routeDeadline);
-      });
+      await this.preparePage(this.page);
       this.assertInitializationOpen();
       return this.page;
     } catch (error) {
       if (this.closed) await this.closeResources().catch(() => undefined);
       throw error;
     }
+  }
+
+  private async preparePage(page: PageLike): Promise<void> {
+    page.setDefaultNavigationTimeout(12_000);
+    page.setDefaultTimeout?.(12_000);
+    // Playwright dismisses unhandled dialogs, and a dismissed beforeunload
+    // prompt cancels the navigation that raised it. Leaving is always intended.
+    page.on?.("dialog", (dialog) => {
+      const leave = dialog.type() === "beforeunload";
+      if (leave) console.info("Accepted beforeunload prompt");
+      void (leave ? dialog.accept() : dialog.dismiss()).catch(() => undefined);
+    });
+    await page.route("**/*", async (route, request) => {
+      const routeDeadline = this.now() + 12_000;
+      const blocked = shouldBlockResource(
+        request.resourceType(),
+        request.url(),
+      );
+      this.recordRequest(request.url(), request.resourceType(), blocked);
+      if (blocked) await this.withDeadline(route.abort(), routeDeadline);
+      else await this.withDeadline(route.continue(), routeDeadline);
+    });
+  }
+
+  /**
+   * Replaces the scan's tab with a new one in the same signed-in context.
+   *
+   * Navigating the stuck tab again timed out in 33 of 45 attempts: once the
+   * board hangs on its loading row, that tab does not even reach
+   * DOMContentLoaded of the next document. A new tab does not inherit whatever
+   * is wedged in it. The old tab is closed in the background, never awaited.
+   */
+  private async freshPage(deadline: number): Promise<PageLike> {
+    const context = this.context;
+    if (context === null || this.closed)
+      throw new PageStructureError("UNSUPPORTED_VALUE", "clientState");
+    const stale = this.page;
+    const page = await this.withDeadline(context.newPage(), deadline);
+    await this.withDeadline(this.preparePage(page), deadline);
+    this.page = page;
+    console.info("Opened a fresh tab for the board");
+    if (stale !== null && stale !== page)
+      void stale.close?.().catch(() => undefined);
+    return page;
   }
 
   private async navigate(
@@ -1701,6 +1724,7 @@ function toOpportunity(
     debtorHistory: debtor.history,
     supplierHistory: supplier.history,
     collectionProblem: false,
+    tableFingerprint: opportunityRowFingerprint(row),
   };
 }
 

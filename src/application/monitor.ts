@@ -317,7 +317,8 @@ export async function runMonitor(
       const alreadyAlerted = fingerprints[opportunity.id]?.alerted === true;
       const save = (alerted = alreadyAlerted) =>
         dependencies.repository.saveOpportunity(opportunity, evaluation, {
-          visibleFingerprint: opportunityFingerprint(opportunity),
+          visibleFingerprint:
+            opportunity.tableFingerprint ?? opportunityFingerprint(opportunity),
           detailCheckedAt,
           alerted,
           // A tab the detail policy skipped on purpose is not missing: the

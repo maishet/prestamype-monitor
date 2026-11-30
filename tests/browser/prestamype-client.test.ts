@@ -619,6 +619,34 @@ describe("PrestamypeClient scan", () => {
     expect(fake.clicks.filter((s) => s.includes("row_table"))).toEqual([]);
   });
 
+  it("skips on the next scan exactly what this scan stores", async () => {
+    // Round trip through what the monitor persists. Building the stored
+    // fingerprint from the panel instead never matched the row in production:
+    // in a week of scans not one auction was skipped.
+    const first = createClient(fake.page);
+    first.beginScan();
+    const opportunities = await first.listEligibleOpportunities(config, {});
+    await first.close();
+    expect(opportunities.length).toBeGreaterThan(0);
+    const known = Object.fromEntries(
+      opportunities.map((opportunity) => [
+        opportunity.id,
+        {
+          visibleFingerprint: opportunity.tableFingerprint!,
+          detailCheckedAt: new Date().toISOString(),
+          alerted: false,
+        },
+      ]),
+    );
+    fake.clicks.length = 0;
+    const second = createClient(fake.page);
+    second.beginScan();
+    const again = await second.listEligibleOpportunities(config, known);
+    await second.close();
+    expect(again).toEqual([]);
+    expect(fake.clicks.filter((s) => s.includes("row_table"))).toEqual([]);
+  });
+
   it("reopens an unchanged row marked with incomplete detail", async () => {
     const row = parseOpportunityRows(TABLE)[0]!;
     const known = {
@@ -1117,6 +1145,49 @@ describe("PrestamypeClient failure handling", () => {
         {},
       );
       expect(navigations).toBe(2);
+    } finally {
+      await client.close();
+      warn.mockRestore();
+    }
+  });
+
+  it("reopens the board in a new tab and lets the stuck one go", async () => {
+    // Navigating the stuck tab again timed out in 33 of 45 production attempts.
+    const stuck = createFakePage({
+      html: () => fixture("opportunities-table-loading.html"),
+    });
+    const stuckGoto = vi.fn(stuck.page.goto);
+    stuck.page.goto = stuckGoto;
+    stuck.page.close = vi.fn(async () => undefined);
+    const fresh = createFakePage();
+    const pages = [stuck.page, fresh.page];
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    let clock = 0;
+    const client = new PrestamypeClient({
+      launcher: {
+        launch: async () => ({
+          newContext: async () => ({
+            newPage: async () => pages.shift()!,
+            close: async () => undefined,
+            setDefaultTimeout: () => undefined,
+          }),
+          close: async () => undefined,
+        }),
+      },
+      storageState: {},
+      deadlineMs: 60_000,
+      now: () => clock,
+      sleep: async (milliseconds: number) => {
+        clock += milliseconds;
+      },
+    });
+    client.beginScan();
+    try {
+      const opportunities = await client.listEligibleOpportunities(config, {});
+      expect(opportunities.length).toBeGreaterThan(0);
+      expect(stuckGoto).toHaveBeenCalledTimes(1);
+      expect(stuck.page.close).toHaveBeenCalledOnce();
+      expect(pages).toEqual([]);
     } finally {
       await client.close();
       warn.mockRestore();

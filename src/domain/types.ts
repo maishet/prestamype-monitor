@@ -63,6 +63,12 @@ export interface Opportunity {
   debtorHistory: PaymentHistory | null;
   supplierHistory: PaymentHistory | null;
   collectionProblem: boolean;
+  /**
+   * The table row's fingerprint, as the next scan will compute it. The panel
+   * carries the same facts in slightly different form, so a fingerprint built
+   * from the panel never matched the row and no auction was ever skipped.
+   */
+  tableFingerprint?: string;
 }
 
 export interface PortfolioSnapshot {
