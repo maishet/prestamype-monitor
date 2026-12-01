@@ -1326,14 +1326,36 @@ export class PrestamypeClient implements OpportunitySource {
     html: string,
     deadline: number,
   ): Promise<boolean> {
-    const pager = parsePager(load(html));
+    const $ = load(html);
+    const pager = parsePager($);
     if (pager === null || pager.to >= pager.total) return false;
-    const next = page.locator(".pagination-content .next-button button");
+    // Until 2026-12-01 the board had the same .pager as the portfolio. Its new
+    // <neo-pagination> went unnoticed, so every scan stopped at page one.
+    const next = page.locator(
+      $(LIVE_SELECTORS.neoPager).length > 0
+        ? LIVE_SELECTORS.neoPagerNext
+        : ".pagination-content .next-button button",
+    );
     if (!(await this.withDeadline(next.isVisible(), deadline))) return false;
     await this.safeClick(next, "pager.next", deadline);
     // The pager said there are more rows, so stopping quietly here would report
-    // a partial portfolio as if it were the whole of it.
-    if (!(await this.waitForRows(page, deadline)))
+    // a partial list as if it were the whole of it. Wait for the next range
+    // itself: the previous page's rows stay rendered until it arrives.
+    const advanced = await this.waitForContent(
+      page,
+      "table",
+      (current) => {
+        const moved = parsePager(load(current));
+        return (
+          moved !== null &&
+          moved.from > pager.from &&
+          !isOpportunityTableLoading(current)
+        );
+      },
+      deadline,
+      12_000,
+    );
+    if (advanced === null)
       throw new Error("A further page of rows did not render");
     return true;
   }

@@ -28,6 +28,8 @@ export const LIVE_SELECTORS = {
   investmentType: "p.tir-column",
   unmissableTooltip: "neo-tooltip",
   pager: ".pager",
+  neoPager: "neo-pagination",
+  neoPagerNext: 'neo-pagination button[aria-label="Página siguiente"]',
   panel: ".container-panel .panel-main",
   panelTitle: "h3.panel-title",
   panelTab: ".tabs-container .tab-item",
@@ -237,7 +239,11 @@ function parseRiskLetter(raw: string): RiskGrade | null {
 // ------------------------------------------------------------ opportunities
 
 export function parsePager($: CheerioAPI): PagerInfo | null {
-  const pager = $(LIVE_SELECTORS.pager).first();
+  // The opportunities board moved to the design system's <neo-pagination> on
+  // 2026-12-01 and carries the same from/to/total attributes; the portfolio
+  // still uses the older .pager.
+  const neo = $(LIVE_SELECTORS.neoPager).first();
+  const pager = neo.length > 0 ? neo : $(LIVE_SELECTORS.pager).first();
   if (pager.length === 0) return null;
   const read = (name: string): number => Number(pager.attr(name));
   const info = { from: read("from"), to: read("to"), total: read("total") };

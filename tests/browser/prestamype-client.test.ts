@@ -647,6 +647,56 @@ describe("PrestamypeClient scan", () => {
     expect(fake.clicks.filter((s) => s.includes("row_table"))).toEqual([]);
   });
 
+  it("walks the board's new neo-pagination to the next page", async () => {
+    // Since 2026-12-01 the board pages with <neo-pagination>; looking only for
+    // the old .pager, every scan silently stopped after page one.
+    const board = fixture("opportunities-table-sin-tipo.html").replace(
+      'total="64" from="1" to="10"',
+      'total="20" from="1" to="10"',
+    );
+    const second = board.replace(
+      'total="20" from="1" to="10"',
+      'total="20" from="11" to="20"',
+    );
+    let current = board;
+    const fake = createFakePage({
+      table: board,
+      html: () => current,
+      onClick: (selector) => {
+        if (selector.includes('aria-label="Página siguiente"'))
+          current = second;
+      },
+    });
+    // Every row already alerted, so the walk opens no panel and only pages.
+    const known = Object.fromEntries(
+      parseOpportunityRows(board, { logSkipped: false }).map((row) => [
+        opportunityRowKey(row),
+        {
+          visibleFingerprint: "x",
+          detailCheckedAt: new Date().toISOString(),
+          alerted: true,
+        },
+      ]),
+    );
+    const client = createClient(fake.page);
+    client.beginScan();
+    try {
+      await client.listEligibleOpportunities(
+        {
+          ...config,
+          minimumAnnualReturnPct: 1,
+          minimumProtectedAnnualReturnPct: 1,
+        },
+        known,
+      );
+    } finally {
+      await client.close();
+    }
+    expect(
+      fake.clicks.filter((s) => s.includes('aria-label="Página siguiente"')),
+    ).toHaveLength(1);
+  });
+
   it("reopens an unchanged row marked with incomplete detail", async () => {
     const row = parseOpportunityRows(TABLE)[0]!;
     const known = {
