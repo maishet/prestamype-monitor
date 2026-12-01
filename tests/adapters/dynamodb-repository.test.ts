@@ -441,6 +441,41 @@ describe("DynamoRepository", () => {
     expect(aws.send).toHaveBeenCalledTimes(5);
   });
 
+  it("trusts the stored incomplete flag over null histories", async () => {
+    const base = {
+      visibleFingerprint: "fp",
+      detailCheckedAt: "2026-12-01T00:00:00.000Z",
+      alerted: false,
+    };
+    const skipped = { debtorHistory: null, supplierHistory: null };
+    const aws = client({
+      Items: [
+        // Histories skipped on purpose: the monitor stored false.
+        {
+          ...base,
+          id: "skipped",
+          detailIncomplete: false,
+          opportunity: skipped,
+        },
+        // Histories the monitor wanted and did not get.
+        {
+          ...base,
+          id: "missing",
+          detailIncomplete: true,
+          opportunity: skipped,
+        },
+        // Written before the flag existed: only the histories can tell.
+        { ...base, id: "legacy", opportunity: skipped },
+      ],
+    });
+    const repository = new DynamoRepository({ client: aws, tableName });
+    const fingerprints = await repository.getOpportunityFingerprints();
+    // Re-deriving it from null histories reopened every skipped panel forever.
+    expect(fingerprints.skipped?.detailIncomplete).toBeUndefined();
+    expect(fingerprints.missing?.detailIncomplete).toBe(true);
+    expect(fingerprints.legacy?.detailIncomplete).toBe(true);
+  });
+
   it("claims only absent or expired alerts, including expiry exactly at now", async () => {
     const aws = client({});
     const repository = new DynamoRepository({

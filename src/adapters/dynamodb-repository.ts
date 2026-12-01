@@ -540,11 +540,17 @@ export class DynamoRepository implements MonitorRepository, SessionStore {
             // reads as "not alerted" and simply costs one more detail read.
             alerted: item.alerted === true,
           };
+          // The stored flag is authoritative: the monitor leaves a history
+          // null on purpose when the auction cannot reach review. Re-deriving
+          // "incomplete" from null histories here overrode that and reopened
+          // every such panel on every scan. Only records written before the
+          // flag existed fall back to the histories.
           const storedOpportunity = record(item.opportunity);
           if (
-            item.detailIncomplete === true ||
-            storedOpportunity?.debtorHistory === null ||
-            storedOpportunity?.supplierHistory === null
+            typeof item.detailIncomplete === "boolean"
+              ? item.detailIncomplete
+              : storedOpportunity?.debtorHistory === null ||
+                storedOpportunity?.supplierHistory === null
           )
             fingerprint.detailIncomplete = true;
           fingerprints[item.id] = fingerprint;
