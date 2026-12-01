@@ -1152,13 +1152,17 @@ describe("PrestamypeClient failure handling", () => {
   });
 
   it("reopens the board in a new tab and lets the stuck one go", async () => {
-    // Navigating the stuck tab again timed out in 33 of 45 production attempts.
+    // Navigating the stuck tab again timed out in 33 of 45 production attempts,
+    // and so did a new tab opened while the stuck one was still alive.
     const stuck = createFakePage({
       html: () => fixture("opportunities-table-loading.html"),
     });
     const stuckGoto = vi.fn(stuck.page.goto);
     stuck.page.goto = stuckGoto;
-    stuck.page.close = vi.fn(async () => undefined);
+    const order: string[] = [];
+    stuck.page.close = vi.fn(async () => {
+      order.push("close stuck");
+    });
     const fresh = createFakePage();
     const pages = [stuck.page, fresh.page];
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -1167,7 +1171,10 @@ describe("PrestamypeClient failure handling", () => {
       launcher: {
         launch: async () => ({
           newContext: async () => ({
-            newPage: async () => pages.shift()!,
+            newPage: async () => {
+              order.push("new page");
+              return pages.shift()!;
+            },
             close: async () => undefined,
             setDefaultTimeout: () => undefined,
           }),
@@ -1187,6 +1194,8 @@ describe("PrestamypeClient failure handling", () => {
       expect(opportunities.length).toBeGreaterThan(0);
       expect(stuckGoto).toHaveBeenCalledTimes(1);
       expect(stuck.page.close).toHaveBeenCalledOnce();
+      // The stuck board must be gone before the new one starts loading.
+      expect(order).toEqual(["new page", "close stuck", "new page"]);
       expect(pages).toEqual([]);
     } finally {
       await client.close();

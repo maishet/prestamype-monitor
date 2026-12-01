@@ -728,7 +728,21 @@ export class PrestamypeClient implements OpportunitySource {
     // accounted for nearly all of the 109 panels opened across 60 scans, at
     // about three seconds each, and could only ever re-confirm a verdict that
     // was already delivered or already below the threshold.
-    return known.visibleFingerprint === opportunityRowFingerprint(row);
+    const unchanged =
+      known.visibleFingerprint === opportunityRowFingerprint(row);
+    if (!unchanged)
+      // Only the fingerprint's own inputs, which are table values and carry no
+      // identity. Comparing two scans' lines shows which input keeps moving.
+      console.info(
+        "Row fingerprint moved",
+        JSON.stringify({
+          id: id.slice(0, 8),
+          risk: rowRisk(row),
+          annualReturnPct: row.annualReturnPct,
+          fundedPct: Math.round(row.fundedPct),
+        }),
+      );
+    return unchanged;
   }
 
   private async openAndParseDetail(
@@ -1453,22 +1467,38 @@ export class PrestamypeClient implements OpportunitySource {
   /**
    * Replaces the scan's tab with a new one in the same signed-in context.
    *
-   * Navigating the stuck tab again timed out in 33 of 45 attempts: once the
-   * board hangs on its loading row, that tab does not even reach
-   * DOMContentLoaded of the next document. A new tab does not inherit whatever
-   * is wedged in it. The old tab is closed in the background, never awaited.
+   * Navigating the stuck tab again timed out in 33 of 45 attempts, and so did
+   * a new tab opened while the stuck one stayed alive: on a ~1 vCPU Lambda the
+   * wedged board keeps the browser busy enough that the next document never
+   * reaches DOMContentLoaded. The stuck tab is closed first, for at most a few
+   * seconds, before the new one starts loading.
    */
   private async freshPage(deadline: number): Promise<PageLike> {
     const context = this.context;
     if (context === null || this.closed)
       throw new PageStructureError("UNSUPPORTED_VALUE", "clientState");
     const stale = this.page;
+    this.page = null;
+    const closeStarted = this.now();
+    let staleClosed = stale === null;
+    if (stale !== null && stale.close !== undefined) {
+      try {
+        await this.withDeadline(
+          stale.close(),
+          Math.min(deadline, this.now() + 3_000),
+        );
+        staleClosed = true;
+      } catch (error) {
+        if (this.now() >= deadline) throw error;
+      }
+    }
     const page = await this.withDeadline(context.newPage(), deadline);
     await this.withDeadline(this.preparePage(page), deadline);
     this.page = page;
-    console.info("Opened a fresh tab for the board");
-    if (stale !== null && stale !== page)
-      void stale.close?.().catch(() => undefined);
+    console.info(
+      "Opened a fresh tab for the board",
+      JSON.stringify({ staleClosed, closeMs: this.now() - closeStarted }),
+    );
     return page;
   }
 
