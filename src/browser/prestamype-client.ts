@@ -649,7 +649,11 @@ export class PrestamypeClient implements OpportunitySource {
           );
         }
       }
-      if (!exhausted && !(await this.goToNextPage(page, html, deadline))) break;
+      if (
+        !exhausted &&
+        !(await this.goToNextPage(page, html, deadline, { partialOk: true }))
+      )
+        break;
     }
 
     console.info(
@@ -1321,10 +1325,18 @@ export class PrestamypeClient implements OpportunitySource {
   }
 
   /** Advances the paginator when the current page is exhausted. */
+  /**
+   * `partialOk` is for the opportunities board: auctions on a page it could
+   * not reach are simply read on a later tick, so a stuck pager ends the walk
+   * with a warning instead of failing a scan whose earlier pages already
+   * counted. The portfolio keeps failing closed: a partial portfolio would
+   * understate exposure.
+   */
   private async goToNextPage(
     page: PageLike,
     html: string,
     deadline: number,
+    { partialOk = false }: { partialOk?: boolean } = {},
   ): Promise<boolean> {
     const $ = load(html);
     const pager = parsePager($);
@@ -1337,7 +1349,23 @@ export class PrestamypeClient implements OpportunitySource {
         : ".pagination-content .next-button button",
     );
     if (!(await this.withDeadline(next.isVisible(), deadline))) return false;
-    await this.safeClick(next, "pager.next", deadline);
+    try {
+      // The neo button never settled as "stable" for Playwright's actionability
+      // check on the live board and timed out three scans in a row; the sort
+      // control already needs the same forced click.
+      await this.safeClick(next, "pager.next", deadline, partialOk);
+    } catch (error) {
+      if (!partialOk || error instanceof ScanDeadlineError) throw error;
+      console.warn(
+        "Next page could not be opened; keeping the pages already read",
+        JSON.stringify({
+          error: error instanceof Error ? error.name : "unknown",
+          to: pager.to,
+          total: pager.total,
+        }),
+      );
+      return false;
+    }
     // The pager said there are more rows, so stopping quietly here would report
     // a partial list as if it were the whole of it. Wait for the next range
     // itself: the previous page's rows stay rendered until it arrives.
@@ -1355,8 +1383,14 @@ export class PrestamypeClient implements OpportunitySource {
       deadline,
       12_000,
     );
-    if (advanced === null)
-      throw new Error("A further page of rows did not render");
+    if (advanced === null) {
+      if (!partialOk) throw new Error("A further page of rows did not render");
+      console.warn(
+        "Next page did not render; keeping the pages already read",
+        JSON.stringify({ to: pager.to, total: pager.total }),
+      );
+      return false;
+    }
     return true;
   }
 

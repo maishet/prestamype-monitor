@@ -697,6 +697,57 @@ describe("PrestamypeClient scan", () => {
     ).toHaveLength(1);
   });
 
+  it("keeps the pages already read when the next-page button never settles", async () => {
+    // Live 2026-12-01: three scans in a row failed on a click timeout here.
+    const board = fixture("opportunities-table-sin-tipo.html");
+    const fake = createFakePage({ table: board, html: () => board });
+    const locate = fake.page.locator;
+    fake.page.locator = (selector) => {
+      const located = locate(selector);
+      if (!selector.includes('aria-label="Página siguiente"')) return located;
+      return {
+        ...located,
+        click: async () => {
+          const timeout = new Error("locator.click: Timeout 12000ms exceeded");
+          timeout.name = "TimeoutError";
+          throw timeout;
+        },
+      };
+    };
+    const known = Object.fromEntries(
+      parseOpportunityRows(board, { logSkipped: false }).map((row) => [
+        opportunityRowKey(row),
+        {
+          visibleFingerprint: "x",
+          detailCheckedAt: new Date().toISOString(),
+          alerted: true,
+        },
+      ]),
+    );
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const client = createClient(fake.page);
+    client.beginScan();
+    try {
+      await expect(
+        client.listEligibleOpportunities(
+          {
+            ...config,
+            minimumAnnualReturnPct: 1,
+            minimumProtectedAnnualReturnPct: 1,
+          },
+          known,
+        ),
+      ).resolves.toBeInstanceOf(Array);
+      expect(warn).toHaveBeenCalledWith(
+        "Next page could not be opened; keeping the pages already read",
+        expect.stringContaining('"total":64'),
+      );
+    } finally {
+      await client.close();
+      warn.mockRestore();
+    }
+  });
+
   it("reopens an unchanged row marked with incomplete detail", async () => {
     const row = parseOpportunityRows(TABLE)[0]!;
     const known = {
