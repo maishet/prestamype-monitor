@@ -1369,20 +1369,51 @@ export class PrestamypeClient implements OpportunitySource {
     // The pager said there are more rows, so stopping quietly here would report
     // a partial list as if it were the whole of it. Wait for the next range
     // itself: the previous page's rows stay rendered until it arrives.
-    const advanced = await this.waitForContent(
-      page,
-      "table",
-      (current) => {
-        const moved = parsePager(load(current));
-        return (
-          moved !== null &&
-          moved.from > pager.from &&
-          !isOpportunityTableLoading(current)
-        );
-      },
-      deadline,
-      12_000,
-    );
+    let lastSeen: string | null = null;
+    const waitForNextRange = (budgetMs: number): Promise<string | null> =>
+      this.waitForContent(
+        page,
+        "next-page",
+        (current) => {
+          lastSeen = current;
+          const moved = parsePager(load(current));
+          return (
+            moved !== null &&
+            moved.from > pager.from &&
+            !isOpportunityTableLoading(current)
+          );
+        },
+        deadline,
+        budgetMs,
+        (current) => ({
+          from: parsePager(load(current))?.from ?? null,
+          previousFrom: pager.from,
+          ...describeOpportunityTable(current),
+        }),
+      );
+    let advanced = await waitForNextRange(12_000);
+    const pagerMoved = (): boolean => {
+      if (lastSeen === null) return false;
+      const moved = parsePager(load(lastSeen));
+      return moved !== null && moved.from > pager.from;
+    };
+    if (advanced === null && !pagerMoved() && this.now() < deadline) {
+      // On 2026-12-01 19 scans in 30 stopped here after 12 s. If the pager
+      // never moved, the forced click was lost (the button may not have been
+      // listening yet); one more click costs little next to losing the
+      // remaining pages until the next tick. The state logged by the wait says
+      // which case it was.
+      console.warn(
+        "Next page click did not register; clicking once more",
+        JSON.stringify({ to: pager.to, total: pager.total }),
+      );
+      try {
+        await this.safeClick(next, "pager.next.retry", deadline, partialOk);
+        advanced = await waitForNextRange(8_000);
+      } catch (error) {
+        if (!partialOk || error instanceof ScanDeadlineError) throw error;
+      }
+    }
     if (advanced === null) {
       if (!partialOk) throw new Error("A further page of rows did not render");
       console.warn(
