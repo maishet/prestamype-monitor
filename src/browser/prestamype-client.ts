@@ -522,11 +522,19 @@ export class PrestamypeClient implements OpportunitySource {
     let sortedByReturn = await this.step("sort", () =>
       this.sortByHighestReturn(page, deadline),
     );
+    let sortedRendered = await this.step("wait-sorted-rows", () =>
+      this.waitForOpportunityRows(page, deadline),
+    );
     if (
-      !(await this.step("wait-sorted-rows", () =>
-        this.waitForOpportunityRows(page, deadline),
-      ))
+      !sortedRendered &&
+      (await this.acceptStuckSortedTable(page, deadline))
     ) {
+      // Whether those rows are in return order is unknown, so walk them as
+      // the reload fallback below does: no cutoff on returns.
+      sortedByReturn = false;
+      sortedRendered = true;
+    }
+    if (!sortedRendered) {
       // Selecting a sort option can make the SPA issue a fresh data request.
       // If that request leaves the table in its loading state, reopen the
       // opportunities route once and scan its default order instead. The
@@ -1153,6 +1161,37 @@ export class PrestamypeClient implements OpportunitySource {
     return unrendered;
   }
 
+  /**
+   * After sorting, the board often keeps its loading row for good with the
+   * old and new rows rendered together (on 2026-12-01, 7 scans in 9). Reopening
+   * the board cost 20-40 s closing the stuck tab and left budget for one page;
+   * the rows on screen are usable as they are.
+   */
+  private async acceptStuckSortedTable(
+    page: PageLike,
+    deadline: number,
+  ): Promise<boolean> {
+    let html: string;
+    try {
+      html = await this.withDeadline(
+        page.content(),
+        Math.min(deadline, this.now() + 2_000),
+      );
+    } catch (error) {
+      if (!(error instanceof ScanDeadlineError) || this.now() >= deadline)
+        throw error;
+      return false;
+    }
+    const state = describeOpportunityTable(html);
+    if (state.loadingRows === 0 || safeParseRows(html).length === 0)
+      return false;
+    console.warn(
+      "Sorted table stuck under its loading row; scanning it unsorted",
+      JSON.stringify(state),
+    );
+    return true;
+  }
+
   /** False when the budget ran out with the table still unrendered. */
   private async waitForRows(
     page: PageLike,
@@ -1391,30 +1430,60 @@ export class PrestamypeClient implements OpportunitySource {
       safeParseRows(current).filter(
         (row) => !previousKeys.has(opportunityRowKey(row)),
       ).length;
-    const started = this.now();
+    let started = this.now();
     let stuck = false;
-    const advanced = await this.waitForContent(
-      page,
-      "next-page",
-      (current) => {
-        const moved = parsePager(load(current));
-        if (moved === null || moved.from <= pager.from) return false;
-        if (!isOpportunityTableLoading(current)) return true;
-        stuck =
-          partialOk &&
-          this.now() - started >= STUCK_PAGE_GRACE_MS &&
-          newRows(current) > 0;
-        return stuck;
-      },
-      deadline,
-      12_000,
-      (current) => ({
-        from: parsePager(load(current))?.from ?? null,
-        previousFrom: pager.from,
-        newRows: newRows(current),
-        ...describeOpportunityTable(current),
-      }),
-    );
+    let lastSeen: string | null = null;
+    const waitForNextRange = (budgetMs: number): Promise<string | null> =>
+      this.waitForContent(
+        page,
+        "next-page",
+        (current) => {
+          lastSeen = current;
+          const moved = parsePager(load(current));
+          if (moved === null || moved.from <= pager.from) return false;
+          if (!isOpportunityTableLoading(current)) return true;
+          stuck =
+            partialOk &&
+            this.now() - started >= STUCK_PAGE_GRACE_MS &&
+            newRows(current) > 0;
+          return stuck;
+        },
+        deadline,
+        budgetMs,
+        (current) => ({
+          from: parsePager(load(current))?.from ?? null,
+          previousFrom: pager.from,
+          newRows: newRows(current),
+          ...describeOpportunityTable(current),
+        }),
+      );
+    let advanced = await waitForNextRange(12_000);
+    const pagerStayed = (): boolean => {
+      if (lastSeen === null) return true;
+      const moved = parsePager(load(lastSeen));
+      return moved !== null && moved.from <= pager.from;
+    };
+    if (
+      advanced === null &&
+      partialOk &&
+      pagerStayed() &&
+      this.now() < deadline
+    ) {
+      // Now and then the pager does not move at all and the table sits on the
+      // same rows with nothing loading (twice on 2026-12-01): the click was
+      // lost. One more costs little next to losing the remaining pages.
+      console.warn(
+        "Next page click did not register; clicking once more",
+        JSON.stringify({ to: pager.to, total: pager.total }),
+      );
+      try {
+        await this.safeClick(next, "pager.next.retry", deadline, true);
+        started = this.now();
+        advanced = await waitForNextRange(8_000);
+      } catch (error) {
+        if (error instanceof ScanDeadlineError) throw error;
+      }
+    }
     if (advanced !== null && stuck)
       console.warn(
         "Next page shown under a stuck loading row; reading its new rows",

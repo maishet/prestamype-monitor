@@ -773,6 +773,128 @@ describe("PrestamypeClient scan", () => {
     }
   });
 
+  it("scans a sorted table stuck under its loading row instead of reopening the board", async () => {
+    // Live 2026-12-01: 7 scans in 9 reopened the board here, losing 20-40 s
+    // closing the stuck tab and reading a single page as a result.
+    const board = fixture("opportunities-table-sin-tipo.html").replace(
+      'total="64" from="1" to="10"',
+      'total="10" from="1" to="10"',
+    );
+    const stuck = board.replace(
+      "<tbody>",
+      '<tbody><tr class="row_table row_table--loading"><td>Buscando</td></tr>',
+    );
+    let current = board;
+    let navigations = 0;
+    const fake = createFakePage({ table: board, html: () => current });
+    const goto = fake.page.goto;
+    fake.page.goto = async (...args) => {
+      navigations += 1;
+      return goto(...args);
+    };
+    const original = fake.page.locator;
+    fake.page.locator = (selector) => {
+      if (selector.includes("multi-select-trigger"))
+        return {
+          ...original(selector),
+          textContent: async () => "Ordenar por: Recomendado",
+        };
+      if (selector.includes("multi-select-option"))
+        return {
+          ...original(selector),
+          click: async () => {
+            current = stuck;
+          },
+        };
+      return original(selector);
+    };
+    let clock = 1_000_000;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const client = createClient(fake.page, {
+      now: () => clock,
+      sleep: async (milliseconds: number) => {
+        clock += milliseconds;
+      },
+      deadlineMs: 90_000,
+    });
+    client.beginScan();
+    try {
+      await client.listEligibleOpportunities(
+        { ...config, allowedRisks: [] },
+        {},
+      );
+      expect(navigations).toBe(1);
+      expect(warn).toHaveBeenCalledWith(
+        "Sorted table stuck under its loading row; scanning it unsorted",
+        expect.stringContaining('"loadingRows":1'),
+      );
+    } finally {
+      await client.close();
+      warn.mockRestore();
+    }
+  });
+
+  it("clicks next once more when the pager did not move at all", async () => {
+    // Live 2026-12-01: twice the pager stayed on its rows with nothing loading.
+    const board = fixture("opportunities-table-sin-tipo.html").replace(
+      'total="64" from="1" to="10"',
+      'total="20" from="1" to="10"',
+    );
+    const second = board.replace(
+      'total="20" from="1" to="10"',
+      'total="20" from="11" to="20"',
+    );
+    let current = board;
+    let nextClicks = 0;
+    const fake = createFakePage({
+      table: board,
+      html: () => current,
+      onClick: (selector) => {
+        if (!selector.includes('aria-label="Página siguiente"')) return;
+        nextClicks += 1;
+        if (nextClicks === 2) current = second;
+      },
+    });
+    const known = Object.fromEntries(
+      parseOpportunityRows(board, { logSkipped: false }).map((row) => [
+        opportunityRowKey(row),
+        {
+          visibleFingerprint: "x",
+          detailCheckedAt: new Date().toISOString(),
+          alerted: true,
+        },
+      ]),
+    );
+    let clock = 1_000_000;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const client = createClient(fake.page, {
+      now: () => clock,
+      sleep: async (milliseconds: number) => {
+        clock += milliseconds;
+      },
+      deadlineMs: 90_000,
+    });
+    client.beginScan();
+    try {
+      await client.listEligibleOpportunities(
+        {
+          ...config,
+          minimumAnnualReturnPct: 1,
+          minimumProtectedAnnualReturnPct: 1,
+        },
+        known,
+      );
+      expect(nextClicks).toBe(2);
+      expect(warn).not.toHaveBeenCalledWith(
+        "Next page did not render; keeping the pages already read",
+        expect.anything(),
+      );
+    } finally {
+      await client.close();
+      warn.mockRestore();
+    }
+  });
+
   it("keeps the pages already read when the next-page button never settles", async () => {
     // Live 2026-12-01: three scans in a row failed on a click timeout here.
     const board = fixture("opportunities-table-sin-tipo.html");
@@ -1444,7 +1566,8 @@ describe("PrestamypeClient failure handling", () => {
         { ...config, allowedRisks: [] },
         {},
       );
-      await vi.advanceTimersByTimeAsync(13_000);
+      // Two more seconds: the stuck-sorted-table check asks the page once more.
+      await vi.advanceTimersByTimeAsync(15_000);
       // The wait's own twelve seconds ran out, not the scan's deadline: this
       // used to surface as ScanDeadlineError and skip the reload below.
       await expect(scan).resolves.toEqual([]);
