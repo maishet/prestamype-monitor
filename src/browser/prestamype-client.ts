@@ -84,6 +84,12 @@ const PROHIBITED_ACTION =
 const LETTER_RISKS: readonly RiskGrade[] = ["A+", "A", "B", "C", "D", "E"];
 const ACTIVE_PORTFOLIO_STATES = /por cobrar|en proceso/iu;
 const MAX_PAGES = 5;
+/**
+ * Read in the board's own order, the best returns can sit on any page and no
+ * cutoff ends the walk early: on 2026-12-01 the board held ~65 auctions and
+ * five pages left about fifteen of them unread.
+ */
+const MAX_UNSORTED_PAGES = 7;
 /** How long a moved pager may sit under a stuck loading row before it counts. */
 const STUCK_PAGE_GRACE_MS = 3_000;
 /**
@@ -563,9 +569,10 @@ export class PrestamypeClient implements OpportunitySource {
     let exhausted = false;
     const seenThisScan = new Set<string>();
 
+    const pageLimit = sortedByReturn ? MAX_PAGES : MAX_UNSORTED_PAGES;
     for (
       let pageNumber = 1;
-      pageNumber <= MAX_PAGES && !exhausted;
+      pageNumber <= pageLimit && !exhausted;
       pageNumber += 1
     ) {
       const html = await this.withDeadline(page.content(), deadline);
@@ -667,7 +674,9 @@ export class PrestamypeClient implements OpportunitySource {
       }
       if (
         !exhausted &&
-        !(await this.goToNextPage(page, html, deadline, { partialOk: true }))
+        // No page past the limit is read, so do not wait for one to load.
+        (pageNumber === pageLimit ||
+          !(await this.goToNextPage(page, html, deadline, { partialOk: true })))
       )
         break;
     }

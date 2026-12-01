@@ -834,6 +834,45 @@ describe("PrestamypeClient scan", () => {
     }
   });
 
+  it("walks seven pages when the board could not be sorted", async () => {
+    // Unsorted, the best returns can be on any page; five pages left about
+    // fifteen auctions of ~65 unread on 2026-12-01.
+    const pageAt = (from: number): string =>
+      fixture("opportunities-table-sin-tipo.html").replace(
+        'total="64" from="1" to="10"',
+        `total="90" from="${from}" to="${from + 9}"`,
+      );
+    let from = 1;
+    let nextClicks = 0;
+    const fake = createFakePage({
+      table: pageAt(1),
+      html: () => pageAt(from),
+      onClick: (selector) => {
+        if (!selector.includes('aria-label="Página siguiente"')) return;
+        nextClicks += 1;
+        from += 10;
+      },
+    });
+    const original = fake.page.locator;
+    fake.page.locator = (selector) =>
+      selector.includes("multi-select-trigger")
+        ? { ...original(selector), isVisible: async () => false }
+        : original(selector);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const client = createClient(fake.page);
+    client.beginScan();
+    try {
+      await client.listEligibleOpportunities(
+        { ...config, allowedRisks: [] },
+        {},
+      );
+      expect(nextClicks).toBe(6);
+    } finally {
+      await client.close();
+      warn.mockRestore();
+    }
+  });
+
   it("clicks next once more when the pager did not move at all", async () => {
     // Live 2026-12-01: twice the pager stayed on its rows with nothing loading.
     const board = fixture("opportunities-table-sin-tipo.html").replace(
