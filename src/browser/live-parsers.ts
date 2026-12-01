@@ -265,13 +265,14 @@ export function parseOpportunityRows(
     throw new PageStructureError("MISSING_FIELD", "opportunitiesTable");
   const rows: OpportunityRow[] = [];
   let firstStructureError: PageStructureError | null = null;
+  const columns = opportunityColumns($, table);
 
   for (const [index, element] of table
     .find(LIVE_SELECTORS.dataRow)
     .toArray()
     .entries()) {
     try {
-      rows.push(parseOpportunityRow($, $(element), index));
+      rows.push(parseOpportunityRow($, $(element), index, columns));
     } catch (error) {
       if (!(error instanceof PageStructureError)) throw error;
       firstStructureError ??= error;
@@ -318,16 +319,80 @@ export function describeOpportunityTable(html: string): OpportunityTableState {
   };
 }
 
+interface OpportunityColumns {
+  readonly client: number;
+  readonly risk: number;
+  readonly amount: number;
+  /** Absent since 2026-12-01: the board stopped showing it. */
+  readonly investmentType: number | null;
+  readonly annualReturn: number;
+  readonly payment: number;
+}
+
+/** The board as it was before Prestamype dropped "Tipo de inversión". */
+const LEGACY_COLUMNS: OpportunityColumns = {
+  client: 0,
+  risk: 1,
+  amount: 2,
+  investmentType: 3,
+  annualReturn: 4,
+  payment: 5,
+};
+
+/**
+ * Where each field sits, by its header rather than by position. On 2026-12-01
+ * the board dropped its "Tipo de inversión" column, every later cell moved one
+ * place left, and a positional parser read the return as the investment type
+ * and the payment date as the return: every row came out at 0 % with no
+ * payment date, which also changed every row's identity.
+ */
+function opportunityColumns(
+  $: CheerioAPI,
+  table: Cheerio<AnyNode>,
+): OpportunityColumns {
+  const headers = table
+    .find("thead th")
+    .toArray()
+    .map((header) =>
+      text($(header))
+        .normalize("NFD")
+        .replace(/\p{Diacritic}/gu, "")
+        .toLowerCase(),
+    );
+  if (headers.length === 0) return LEGACY_COLUMNS;
+  const find = (pattern: RegExp): number =>
+    headers.findIndex((header) => pattern.test(header));
+  const columns = {
+    client: find(/cliente/u),
+    risk: find(/riesgo/u),
+    amount: find(/monto/u),
+    investmentType: find(/tipo/u),
+    annualReturn: find(/retorno/u),
+    payment: find(/pago/u),
+  };
+  for (const [field, position] of Object.entries(columns))
+    if (position < 0 && field !== "investmentType")
+      throw new PageStructureError(
+        "MISSING_FIELD",
+        `opportunitiesTable.header.${field}`,
+      );
+  return {
+    ...columns,
+    investmentType: columns.investmentType < 0 ? null : columns.investmentType,
+  };
+}
+
 function parseOpportunityRow(
   $: CheerioAPI,
   row: Cheerio<AnyNode>,
   index: number,
+  columns: OpportunityColumns,
 ): OpportunityRow {
   const at = (position: number): Cheerio<AnyNode> =>
     row.find("td").eq(position);
   const where = (field: string): string => `row[${index}].${field}`;
 
-  const client = at(0).find(LIVE_SELECTORS.clientCell).first();
+  const client = at(columns.client).find(LIVE_SELECTORS.clientCell).first();
   const commercialName = requireText(
     client.find(LIVE_SELECTORS.clientName).first(),
     where("commercialName"),
@@ -335,7 +400,7 @@ function parseOpportunityRow(
   const legalName =
     text(client.find(LIVE_SELECTORS.clientLegalName).first()) || commercialName;
 
-  const riskCell = at(1);
+  const riskCell = at(columns.risk);
   const protectedCapital =
     riskCell.find(LIVE_SELECTORS.riskShield).length > 0 &&
     text(riskCell) === "";
@@ -343,16 +408,21 @@ function parseOpportunityRow(
   if (!protectedCapital && risk === null)
     throw new PageStructureError("UNSUPPORTED_VALUE", where("risk"));
 
-  const amountCell = at(2);
+  const amountCell = at(columns.amount);
   const amountLabel = amountCell.find(LIVE_SELECTORS.amountLabel).first();
   const amountRaw = text(amountLabel) || text(amountCell);
   if (amountRaw === "")
     throw new PageStructureError("MISSING_FIELD", where("totalAmount"));
   const money = parseMoney(amountRaw, where("totalAmount"));
-  const investmentCell = at(3);
+  const investmentCell =
+    columns.investmentType === null ? null : at(columns.investmentType);
   const investmentRaw =
-    text(investmentCell.find(LIVE_SELECTORS.investmentType).first()) ||
-    text(investmentCell);
+    investmentCell === null
+      ? ""
+      : text(investmentCell.find(LIVE_SELECTORS.investmentType).first()) ||
+        text(investmentCell);
+  const returnCell = at(columns.annualReturn);
+  const paymentCell = at(columns.payment);
 
   return {
     commercialName,
@@ -364,9 +434,10 @@ function parseOpportunityRow(
     fundedPct: parseFundedPercentage(amountCell, where("fundedPct")),
     investmentType: parseInvestmentType(
       `${investmentRaw} ${text(row)} ${row.toString()}`,
+      investmentCell !== null,
     ),
     annualReturnPct: (() => {
-      const visible = text(at(4));
+      const visible = text(returnCell);
       // Some neo-badge variants render this value only in a shadow slot. The
       // live client hydrates the placeholder from the visible locator text.
       // Do not treat arbitrary badge markup as a malformed percentage: a
@@ -378,14 +449,15 @@ function parseOpportunityRow(
         : 0;
     })(),
     unmissable: /imperdible/iu.test(
-      at(4).find(LIVE_SELECTORS.unmissableTooltip).attr("description") ?? "",
+      returnCell.find(LIVE_SELECTORS.unmissableTooltip).attr("description") ??
+        "",
     ),
     estimatedPaymentAt: optionalDate(
-      text(at(5).find(LIVE_SELECTORS.clientName).first()),
+      text(paymentCell.find(LIVE_SELECTORS.clientName).first()),
       where("estimatedPaymentAt"),
     ),
     daysToPayment: parseRemainingDays(
-      text(at(5).find(LIVE_SELECTORS.clientLegalName).first()),
+      text(paymentCell.find(LIVE_SELECTORS.clientLegalName).first()),
     ),
   };
 }
@@ -399,7 +471,10 @@ function parseFundedPercentage(cell: Cheerio<AnyNode>, field: string): number {
   return rounded === "" ? 0 : parsePercentage(rounded, field);
 }
 
-function parseInvestmentType(raw: string): InvestmentType {
+function parseInvestmentType(
+  raw: string,
+  columnShown: boolean,
+): InvestmentType {
   const value = raw.trim().toLowerCase();
   // The current table may include auxiliary text in the cell after a CSS
   // redesign; identify the semantic label instead of requiring an exact
@@ -409,8 +484,10 @@ function parseInvestmentType(raw: string): InvestmentType {
   // The opportunities view is the Factoring board. Some live rows render
   // this label only inside a shadow slot, so Cheerio cannot see it even
   // though the row is otherwise complete. Keep the row evaluable; a visible
-  // Confirming label still wins above whenever it is present.
-  console.warn("Unknown opportunity investment type; using board default");
+  // Confirming label still wins above whenever it is present. Since the board
+  // dropped the column, the default is expected and not worth a warning.
+  if (columnShown)
+    console.warn("Unknown opportunity investment type; using board default");
   return "Factoring";
 }
 

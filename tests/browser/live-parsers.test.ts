@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   isOpportunityTableLoading,
@@ -52,6 +52,45 @@ describe("primitives", () => {
   it("reads a percentage out of surrounding text", () => {
     expect(parsePercentage("14.84 %", "x")).toBe(14.84);
     expect(parsePercentage("9.25% anual 0.74% mensual", "x")).toBe(9.25);
+  });
+});
+
+describe("opportunities table without the investment-type column", () => {
+  // Live board since 2026-12-01: "Tipo de inversión" is gone and every later
+  // cell moved one place left. Read by position, every row came out at 0 %
+  // return with no payment date.
+  const html = fixture("opportunities-table-sin-tipo.html");
+
+  it("finds return and payment date by their headers", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const rows = parseOpportunityRows(html);
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows[0]).toMatchObject({
+      risk: "B",
+      annualReturnPct: 11.09,
+      fundedPct: 16.17,
+      estimatedPaymentAt: "2027-03-04",
+      daysToPayment: 93,
+      investmentType: "Factoring",
+    });
+    for (const row of rows) {
+      expect(row.annualReturnPct).toBeGreaterThan(0);
+      expect(row.estimatedPaymentAt).not.toBeNull();
+    }
+    // The column being absent is the board's design now, not an anomaly.
+    expect(warn).not.toHaveBeenCalledWith(
+      "Unknown opportunity investment type; using board default",
+    );
+    warn.mockRestore();
+  });
+
+  it("treats a missing required header as a changed page", () => {
+    const page = html.replace(/Retorno anualizado/gu, "Ganancia");
+    expect(() => parseOpportunityRows(page)).toThrow(
+      expect.objectContaining({
+        field: "opportunitiesTable.header.annualReturn",
+      }),
+    );
   });
 });
 
@@ -121,7 +160,9 @@ describe("opportunities table", () => {
     ).toBe(true);
     expect(isOpportunityTableLoading(html)).toBe(false);
     expect(isOpportunityTableReady(html)).toBe(true);
-    expect(isOpportunityTableReady(fixture("opportunities-table-loading.html"))).toBe(false);
+    expect(
+      isOpportunityTableReady(fixture("opportunities-table-loading.html")),
+    ).toBe(false);
   });
 
   it("parses every row of the filtered and sorted page", () => {
