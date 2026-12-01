@@ -84,6 +84,8 @@ const PROHIBITED_ACTION =
 const LETTER_RISKS: readonly RiskGrade[] = ["A+", "A", "B", "C", "D", "E"];
 const ACTIVE_PORTFOLIO_STATES = /por cobrar|en proceso/iu;
 const MAX_PAGES = 5;
+/** How long a moved pager may sit under a stuck loading row before it counts. */
+const STUCK_PAGE_GRACE_MS = 3_000;
 /**
  * Opening a row may require the main panel plus two independently loaded tabs.
  * Keep enough of the scan deadline for that unit of work or return the details
@@ -551,6 +553,7 @@ export class PrestamypeClient implements OpportunitySource {
     let deferredForBudget = 0;
     const detailCounts = { investTabs: 0, debtorTabs: 0, supplierTabs: 0 };
     let exhausted = false;
+    const seenThisScan = new Set<string>();
 
     for (
       let pageNumber = 1;
@@ -569,6 +572,11 @@ export class PrestamypeClient implements OpportunitySource {
         id: string;
       }> = [];
       for (const [index, row] of rows.entries()) {
+        // A page shown under a stuck loading row still lists the previous
+        // page's rows next to its own; read each auction once per scan.
+        const seenKey = opportunityRowKey(row);
+        if (seenThisScan.has(seenKey)) continue;
+        seenThisScan.add(seenKey);
         scanned += 1;
         // Shadow-rendered return badges can be absent from light DOM. Keep
         // those rows in the candidate stream so openAndParseDetail can read
@@ -1369,51 +1377,53 @@ export class PrestamypeClient implements OpportunitySource {
     // The pager said there are more rows, so stopping quietly here would report
     // a partial list as if it were the whole of it. Wait for the next range
     // itself: the previous page's rows stay rendered until it arrives.
-    let lastSeen: string | null = null;
-    const waitForNextRange = (budgetMs: number): Promise<string | null> =>
-      this.waitForContent(
-        page,
-        "next-page",
-        (current) => {
-          lastSeen = current;
-          const moved = parsePager(load(current));
-          return (
-            moved !== null &&
-            moved.from > pager.from &&
-            !isOpportunityTableLoading(current)
-          );
-        },
-        deadline,
-        budgetMs,
-        (current) => ({
-          from: parsePager(load(current))?.from ?? null,
-          previousFrom: pager.from,
-          ...describeOpportunityTable(current),
+    //
+    // On the board the pager often moves but the table keeps its "loading" row
+    // for good, with the new page's rows rendered next to the old ones: on
+    // 2026-12-01 most scans stopped at page one waiting for that row to go
+    // (logged as from 11, 20 data rows, 1 loading row). After a short grace the
+    // board accepts that state as long as it shows rows the previous page did
+    // not; the scan loop skips the ones it already read.
+    const previousKeys = new Set(
+      safeParseRows(html).map((row) => opportunityRowKey(row)),
+    );
+    const newRows = (current: string): number =>
+      safeParseRows(current).filter(
+        (row) => !previousKeys.has(opportunityRowKey(row)),
+      ).length;
+    const started = this.now();
+    let stuck = false;
+    const advanced = await this.waitForContent(
+      page,
+      "next-page",
+      (current) => {
+        const moved = parsePager(load(current));
+        if (moved === null || moved.from <= pager.from) return false;
+        if (!isOpportunityTableLoading(current)) return true;
+        stuck =
+          partialOk &&
+          this.now() - started >= STUCK_PAGE_GRACE_MS &&
+          newRows(current) > 0;
+        return stuck;
+      },
+      deadline,
+      12_000,
+      (current) => ({
+        from: parsePager(load(current))?.from ?? null,
+        previousFrom: pager.from,
+        newRows: newRows(current),
+        ...describeOpportunityTable(current),
+      }),
+    );
+    if (advanced !== null && stuck)
+      console.warn(
+        "Next page shown under a stuck loading row; reading its new rows",
+        JSON.stringify({
+          from: parsePager(load(advanced))?.from ?? null,
+          newRows: newRows(advanced),
+          ...describeOpportunityTable(advanced),
         }),
       );
-    let advanced = await waitForNextRange(12_000);
-    const pagerMoved = (): boolean => {
-      if (lastSeen === null) return false;
-      const moved = parsePager(load(lastSeen));
-      return moved !== null && moved.from > pager.from;
-    };
-    if (advanced === null && !pagerMoved() && this.now() < deadline) {
-      // On 2026-12-01 19 scans in 30 stopped here after 12 s. If the pager
-      // never moved, the forced click was lost (the button may not have been
-      // listening yet); one more click costs little next to losing the
-      // remaining pages until the next tick. The state logged by the wait says
-      // which case it was.
-      console.warn(
-        "Next page click did not register; clicking once more",
-        JSON.stringify({ to: pager.to, total: pager.total }),
-      );
-      try {
-        await this.safeClick(next, "pager.next.retry", deadline, partialOk);
-        advanced = await waitForNextRange(8_000);
-      } catch (error) {
-        if (!partialOk || error instanceof ScanDeadlineError) throw error;
-      }
-    }
     if (advanced === null) {
       if (!partialOk) throw new Error("A further page of rows did not render");
       console.warn(
@@ -1784,6 +1794,15 @@ export class PrestamypeClient implements OpportunitySource {
 }
 
 /** Quotes a company name for a Playwright `:text-is("...")` selector. */
+/** Rows a half-rendered table already shows; none while it shows none. */
+function safeParseRows(html: string): OpportunityRow[] {
+  try {
+    return parseOpportunityRows(html, { logSkipped: false });
+  } catch {
+    return [];
+  }
+}
+
 function escapeSelectorText(value: string): string {
   return value.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
 }

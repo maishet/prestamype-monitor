@@ -697,29 +697,38 @@ describe("PrestamypeClient scan", () => {
     ).toHaveLength(1);
   });
 
-  it("clicks next once more when the first click left the pager where it was", async () => {
-    // Live 2026-12-01: 19 scans in 30 waited 12 s on page two and gave up.
+  it("reads the next page even when its loading row never goes away", async () => {
+    // Live 2026-12-01: the pager moved to rows 11-20 but the table kept its
+    // loading row for good, showing the old page's rows next to the new ones,
+    // and most scans gave up on page one.
     const board = fixture("opportunities-table-sin-tipo.html").replace(
       'total="64" from="1" to="10"',
       'total="20" from="1" to="10"',
     );
-    const second = board.replace(
-      'total="20" from="1" to="10"',
-      'total="20" from="11" to="20"',
+    const open = board.indexOf("<tbody>") + "<tbody>".length;
+    const close = board.indexOf("</tbody>");
+    const pageOneRows = board.slice(open, close);
+    const pageTwoRows = pageOneRows.replace(
+      /class="sublabel">([^<]*)</gu,
+      'class="sublabel">P2 $1<',
     );
+    const stuck = (
+      board.slice(0, open) +
+      '<tr class="row_table row_table--loading"><td>Buscando</td></tr>' +
+      pageOneRows +
+      pageTwoRows +
+      board.slice(close)
+    ).replace('total="20" from="1" to="10"', 'total="20" from="11" to="20"');
     let current = board;
-    let nextClicks = 0;
     const fake = createFakePage({
       table: board,
       html: () => current,
       onClick: (selector) => {
-        if (!selector.includes('aria-label="Página siguiente"')) return;
-        nextClicks += 1;
-        if (nextClicks === 2) current = second;
+        if (selector.includes('aria-label="Página siguiente"')) current = stuck;
       },
     });
     const known = Object.fromEntries(
-      parseOpportunityRows(board, { logSkipped: false }).map((row) => [
+      parseOpportunityRows(stuck, { logSkipped: false }).map((row) => [
         opportunityRowKey(row),
         {
           visibleFingerprint: "x",
@@ -730,6 +739,7 @@ describe("PrestamypeClient scan", () => {
     );
     let clock = 1_000_000;
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
     const client = createClient(fake.page, {
       now: () => clock,
       sleep: async (milliseconds: number) => {
@@ -747,14 +757,19 @@ describe("PrestamypeClient scan", () => {
         },
         known,
       );
-      expect(nextClicks).toBe(2);
       expect(warn).not.toHaveBeenCalledWith(
         "Next page did not render; keeping the pages already read",
         expect.anything(),
       );
+      // Ten rows from each page, each read once.
+      expect(info).toHaveBeenCalledWith(
+        "Opportunities scanned",
+        expect.stringContaining('"scanned":20,'),
+      );
     } finally {
       await client.close();
       warn.mockRestore();
+      info.mockRestore();
     }
   });
 
