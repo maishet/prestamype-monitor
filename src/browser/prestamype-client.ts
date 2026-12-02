@@ -98,6 +98,14 @@ const STUCK_PAGE_GRACE_MS = 3_000;
  * already completed; the next scheduled scan will pick up the deferred rows.
  */
 const MAX_DETAIL_START_RESERVE_MS = 30_000;
+/** A rendered return cell answers at once; longer means the row is gone. */
+const RETURN_CELL_TIMEOUT_MS = 2_000;
+/**
+ * Panel failures in a row before the rest of that page's details are left to
+ * a later scan. On 2026-12-02 panels kept failing on pages shown under a stuck
+ * loading row (five 8 s waits in a row) and opened again on the next clean page.
+ */
+const PANEL_FAILURES_PER_PAGE = 2;
 /** How long the browser gets to shut itself down before it is killed. */
 const CLEANUP_BUDGET_MS = 3_000;
 /** Chromium under @sparticuz ships as either of these. */
@@ -110,7 +118,7 @@ export interface LocatorLike {
   }): Promise<void>;
   isVisible(): Promise<boolean>;
   isChecked?(): Promise<boolean>;
-  textContent(): Promise<string | null>;
+  textContent(options?: { timeout?: number }): Promise<string | null>;
   count?(): Promise<number>;
   nth?(index: number): LocatorLike;
   first?(): LocatorLike;
@@ -565,6 +573,7 @@ export class PrestamypeClient implements OpportunitySource {
     let scanned = 0;
     let skippedUnchanged = 0;
     let deferredForBudget = 0;
+    let deferredForPanel = 0;
     const detailCounts = { investTabs: 0, debtorTabs: 0, supplierTabs: 0 };
     let exhausted = false;
     const seenThisScan = new Set<string>();
@@ -622,7 +631,20 @@ export class PrestamypeClient implements OpportunitySource {
           Number(knownFingerprints[b.id]?.detailIncomplete === true) -
           Number(knownFingerprints[a.id]?.detailIncomplete === true),
       );
-      for (const { index, row, id } of candidates) {
+      let panelFailures = 0;
+      for (const [position, { index, row, id }] of candidates.entries()) {
+        if (panelFailures >= PANEL_FAILURES_PER_PAGE) {
+          // Not marked seen: the next scan opens these rows again.
+          deferredForPanel += candidates.length - position;
+          console.warn(
+            "Panels keep failing on this page; leaving its other rows for a later scan",
+            JSON.stringify({
+              page: pageNumber,
+              deferred: candidates.length - position,
+            }),
+          );
+          break;
+        }
         if (!this.hasDetailBudget(deadline)) {
           deferredForBudget += 1;
           exhausted = true;
@@ -640,6 +662,7 @@ export class PrestamypeClient implements OpportunitySource {
               detailPolicy,
             ),
           );
+          panelFailures = 0;
         } catch (error) {
           if (error instanceof ScanDeadlineError) {
             deferredForBudget += 1;
@@ -651,6 +674,11 @@ export class PrestamypeClient implements OpportunitySource {
             (error instanceof PageStructureError &&
               /^(interaction\.row|panel(?:\.|$))/u.test(error.field));
           if (!recoverableDetailError) throw error;
+          if (
+            error instanceof PageStructureError &&
+            /^panel(?:\.|$)/u.test(error.field)
+          )
+            panelFailures += 1;
           // A single row can re-render between the table snapshot and the
           // click. Detail is enrichment, not a reason to pause all monitoring;
           // keep scanning the remaining rows and report only a sanitized cause.
@@ -687,6 +715,7 @@ export class PrestamypeClient implements OpportunitySource {
         scanned,
         skippedUnchanged,
         deferredForBudget,
+        deferredForPanel,
         detailed: results.length,
         ...detailCounts,
         floor,
@@ -714,7 +743,26 @@ export class PrestamypeClient implements OpportunitySource {
         hydrated.push(row);
         continue;
       }
-      const raw = (await this.withDeadline(cell.textContent(), deadline)) ?? "";
+      let raw: string;
+      try {
+        raw =
+          (await this.withDeadline(
+            cell.textContent({ timeout: RETURN_CELL_TIMEOUT_MS }),
+            Math.min(deadline, this.now() + RETURN_CELL_TIMEOUT_MS),
+          )) ?? "";
+      } catch (error) {
+        if (error instanceof ScanDeadlineError && this.now() >= deadline)
+          throw error;
+        // 2026-12-02 a stuck table re-rendered between the snapshot and this
+        // read, so row 20 vanished and its 12 s wait failed the whole scan.
+        // The parsed values stand; any return they lack is read from the panel.
+        console.warn(
+          "Return cell vanished while reading the table; keeping parsed rows",
+          JSON.stringify({ row: index, rendered: count, parsed: rows.length }),
+        );
+        hydrated.push(...rows.slice(index));
+        break;
+      }
       try {
         const annualReturnPct = parsePercentage(raw, "annualReturnPct");
         hydrated.push({ ...row, annualReturnPct });

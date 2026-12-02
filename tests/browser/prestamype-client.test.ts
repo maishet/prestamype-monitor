@@ -834,6 +834,115 @@ describe("PrestamypeClient scan", () => {
     }
   });
 
+  it("leaves a page's details after two panels fail and moves to the next page", async () => {
+    // Live 2026-12-02: on pages under a stuck loading row panels kept failing,
+    // five 8 s waits in a row, and the scan ran out of time on page one while
+    // panels opened fine again on the next clean page.
+    const board = fixture("opportunities-table-sin-tipo.html").replace(
+      'total="64" from="1" to="10"',
+      'total="20" from="1" to="10"',
+    );
+    const second = board
+      .replace('total="20" from="1" to="10"', 'total="20" from="11" to="20"')
+      .replace(/class="sublabel">([^<]*)</gu, 'class="sublabel">P2 $1<');
+    let current = board;
+    const panelClicks = [0, 0];
+    let pageIndex = 0;
+    // content() never shows a panel, so every row's panel times out.
+    const fake = createFakePage({
+      table: board,
+      html: () => current,
+      onClick: (selector) => {
+        if (selector.includes('aria-label="Página siguiente"')) {
+          current = second;
+          pageIndex = 1;
+        } else if (selector.includes("cell-content"))
+          panelClicks[pageIndex]! += 1;
+      },
+    });
+    let clock = 1_000_000;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    const client = createClient(fake.page, {
+      now: () => clock,
+      sleep: async (milliseconds: number) => {
+        clock += milliseconds;
+      },
+      deadlineMs: 90_000,
+    });
+    client.beginScan();
+    try {
+      await client.listEligibleOpportunities(
+        {
+          ...config,
+          minimumAnnualReturnPct: 1,
+          minimumProtectedAnnualReturnPct: 1,
+        },
+        {},
+      );
+      expect(panelClicks).toEqual([2, 2]);
+      expect(warn).toHaveBeenCalledWith(
+        "Panels keep failing on this page; leaving its other rows for a later scan",
+        expect.stringContaining('"page":1'),
+      );
+      expect(info).toHaveBeenCalledWith(
+        "Opportunities scanned",
+        expect.stringContaining('"scanned":20,'),
+      );
+    } finally {
+      await client.close();
+      warn.mockRestore();
+      info.mockRestore();
+    }
+  });
+
+  it("keeps scanning when a return cell vanishes while the table is read", async () => {
+    // Live 2026-12-02, twice: a stuck table re-rendered mid-read, the cell of
+    // row 20 was gone and its 12 s wait failed the whole scan.
+    const fake = createFakePage({
+      table: fixture("opportunities-table-sin-tipo.html"),
+    });
+    const original = fake.page.locator;
+    fake.page.locator = (selector) => {
+      const locator = original(selector);
+      const wrap = (inner: LocatorLike, path: string): LocatorLike => ({
+        ...inner,
+        nth: (index: number) =>
+          wrap(inner.nth!(index), `${path} >> nth=${index}`),
+        locator: (nested: string) =>
+          wrap(inner.locator!(nested), `${path} ${nested}`),
+        async textContent(options?: { timeout?: number }) {
+          const row = /row_table--clickable >> nth=(\d+) td >> nth=4$/u.exec(
+            path,
+          );
+          if (row !== null && Number(row[1]) >= 3)
+            throw Object.assign(
+              new Error("locator.textContent: Timeout 2000ms exceeded."),
+              { name: "TimeoutError" },
+            );
+          return inner.textContent(options);
+        },
+      });
+      return wrap(locator, selector);
+    };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const client = createClient(fake.page);
+    client.beginScan();
+    try {
+      await client.listEligibleOpportunities(
+        { ...config, allowedRisks: [] },
+        {},
+      );
+      expect(warn).toHaveBeenCalledWith(
+        "Return cell vanished while reading the table; keeping parsed rows",
+        expect.stringContaining('"row":3'),
+      );
+    } finally {
+      await client.close();
+      warn.mockRestore();
+    }
+  });
+
   it("walks seven pages when the board could not be sorted", async () => {
     // Unsorted, the best returns can be on any page; five pages left about
     // fifteen auctions of ~65 unread on 2026-12-01.
