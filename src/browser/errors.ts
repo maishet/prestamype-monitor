@@ -50,3 +50,11 @@ export class ScanDeadlineError extends Error {
     this.name = "ScanDeadlineError";
   }
 }
+
+/** Not a PageStructureError: one odd pop-up must not pause the monitor. */
+export class UnclosableOverlayError extends Error {
+  constructor() {
+    super("A pop-up without a recognisable close control covers the page");
+    this.name = "UnclosableOverlayError";
+  }
+}

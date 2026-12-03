@@ -18,12 +18,14 @@ import type {
 } from "../domain/types.js";
 import { normalizeLegalName } from "../domain/normalization.js";
 import { withoutCoreDumps } from "../runtime/container.js";
+import { redactSensitiveText } from "../security/redaction.js";
 import {
   PageStructureError,
   RateLimitError,
   ScanDeadlineError,
   SessionChallengeError,
   SessionExpiredError,
+  UnclosableOverlayError,
 } from "./errors.js";
 import {
   LIVE_SELECTORS,
@@ -112,6 +114,9 @@ const RETURN_CELL_TIMEOUT_MS = 2_000;
 const PANEL_FAILURES_PER_PAGE = 2;
 /** How long the browser gets to shut itself down before it is killed. */
 const CLEANUP_BUDGET_MS = 3_000;
+/** A pop-up may render before its close control, or be on its way out. */
+const OVERLAY_GRACE_POLLS = 8;
+const OVERLAY_GRACE_POLL_MS = 250;
 /** Chromium under @sparticuz ships as either of these. */
 const BROWSER_PROCESS = /chrom|headless_shell/iu;
 
@@ -132,6 +137,7 @@ export interface LocatorLike {
     fn: (
       element: {
         setAttribute(name: string, value: string): void;
+        getAttribute(name: string): string | null;
         remove(): void;
       },
       arg: string,
@@ -959,6 +965,107 @@ export class PrestamypeClient implements OpportunitySource {
     );
   }
 
+  /** The overlay's text; throws for the screens only a person may answer. */
+  private async readDismissibleOverlay(
+    modal: LocatorLike,
+    deadline: number,
+  ): Promise<string> {
+    const text = (
+      (await this.withDeadline(modal.textContent(), deadline)) ?? ""
+    )
+      .normalize("NFD")
+      .replace(/\p{M}/gu, "");
+    // A campaign may mention investing; only authentication/consent screens
+    // require manual intervention. Never click their confirm/accept controls.
+    if (
+      /captcha|verifica.{0,30}(identidad|humano)|codigo de verificacion/iu.test(
+        text,
+      )
+    )
+      throw new SessionChallengeError();
+    if (/sesion.{0,20}(expir|caduc)|inicia.{0,10}sesion/iu.test(text))
+      throw new SessionExpiredError();
+    if (
+      /acept[ae][rs]?.{0,50}(terminos|condiciones|contrato)|firma.{0,25}contrato/iu.test(
+        text,
+      )
+    )
+      throw new PageStructureError(
+        "UNSUPPORTED_VALUE",
+        "overlay.manual-consent",
+      );
+    return text;
+  }
+
+  /** Whether the overlay left, or showed a way to close it, within the grace. */
+  private async overlaySettled(
+    modal: LocatorLike,
+    icon: LocatorLike,
+    close: LocatorLike,
+    deadline: number,
+  ): Promise<boolean> {
+    for (let poll = 0; poll < OVERLAY_GRACE_POLLS; poll += 1) {
+      // Optional panel tabs click with a deadline of their own, barely longer
+      // than this grace; running into it would end the whole walk.
+      if (deadline - this.now() < 4 * OVERLAY_GRACE_POLL_MS) return false;
+      await this.withDeadline(this.sleep(OVERLAY_GRACE_POLL_MS), deadline);
+      if (
+        !(await this.withDeadline(modal.isVisible(), deadline)) ||
+        (await this.withDeadline(icon.isVisible(), deadline)) ||
+        (await this.withDeadline(close.isVisible(), deadline))
+      )
+        return true;
+    }
+    return false;
+  }
+
+  /** Best effort: what the pop-up says and which controls it offers. */
+  private async logUnclosableOverlay(
+    page: PageLike,
+    selector: string,
+    modal: LocatorLike,
+    deadline: number,
+  ): Promise<void> {
+    const limit = Math.min(deadline, this.now() + 1_000);
+    const safe = (value: string | null): string =>
+      redactSensitiveText(value ?? "")
+        .replace(/\s+/gu, " ")
+        .replace(/\d/gu, "#")
+        .trim();
+    let text = "";
+    const controls: string[] = [];
+    try {
+      text = safe(await this.withDeadline(modal.textContent(), limit));
+      const found = page.locator(
+        `${selector} :is(button, [role="button"], a, i, svg)`,
+      );
+      const count =
+        found.count === undefined
+          ? 0
+          : await this.withDeadline(found.count(), limit);
+      for (let index = 0; index < Math.min(count, 8); index += 1) {
+        const control = found.nth?.(index);
+        if (control?.evaluate === undefined) break;
+        const attributes = await this.withDeadline(
+          control.evaluate(
+            (element) =>
+              `${element.getAttribute("class") ?? ""} ${element.getAttribute("aria-label") ?? ""}`,
+            "",
+          ),
+          limit,
+        );
+        const label = await this.withDeadline(control.textContent(), limit);
+        controls.push(`${safe(label)} [${safe(attributes)}]`.slice(0, 80));
+      }
+    } catch {
+      // Log what was read; the caller reports the pop-up itself.
+    }
+    console.warn(
+      "Pop-up without a recognisable close control",
+      JSON.stringify({ selector, text: text.slice(0, 300), controls }),
+    );
+  }
+
   private async dismissOverlay(
     page: PageLike,
     deadline: number,
@@ -969,6 +1076,7 @@ export class PrestamypeClient implements OpportunitySource {
       "dialog[open]:visible",
     ] as const;
     const visibleSelector = `:is(${overlaySelectors.join(", ")})`;
+    let waited = false;
     for (let dismissed = 0; dismissed < 4; dismissed += 1) {
       let selector = "";
       let modal: LocatorLike | null = null;
@@ -990,30 +1098,7 @@ export class PrestamypeClient implements OpportunitySource {
         break;
       }
       if (modal === null) return;
-      const text = (
-        (await this.withDeadline(modal.textContent(), deadline)) ?? ""
-      )
-        .normalize("NFD")
-        .replace(/\p{M}/gu, "");
-      // A campaign may mention investing; only authentication/consent screens
-      // require manual intervention. Never click their confirm/accept controls.
-      if (
-        /captcha|verifica.{0,30}(identidad|humano)|codigo de verificacion/iu.test(
-          text,
-        )
-      )
-        throw new SessionChallengeError();
-      if (/sesion.{0,20}(expir|caduc)|inicia.{0,10}sesion/iu.test(text))
-        throw new SessionExpiredError();
-      if (
-        /acept[ae][rs]?.{0,50}(terminos|condiciones|contrato)|firma.{0,25}contrato/iu.test(
-          text,
-        )
-      )
-        throw new PageStructureError(
-          "UNSUPPORTED_VALUE",
-          "overlay.manual-consent",
-        );
+      const text = await this.readDismissibleOverlay(modal, deadline);
       // The live page puts an <i class="icon-close"> over its button hitbox.
       // Force the containing close button so the overlay cannot intercept it.
       const icon =
@@ -1062,8 +1147,22 @@ export class PrestamypeClient implements OpportunitySource {
           }
         }
       } else {
-        if (!(await this.withDeadline(close.isVisible(), deadline)))
-          throw new PageStructureError("MISSING_FIELD", "overlay.safe-close");
+        if (!(await this.withDeadline(close.isVisible(), deadline))) {
+          if (
+            !waited &&
+            (await this.overlaySettled(modal, icon, close, deadline))
+          ) {
+            // Look again from the start, its text included, at no cost to the
+            // number of pop-ups this call may dismiss.
+            waited = true;
+            dismissed -= 1;
+            continue;
+          }
+          // A captcha or consent text may have loaded in the meantime.
+          await this.readDismissibleOverlay(modal, deadline);
+          await this.logUnclosableOverlay(page, selector, modal, deadline);
+          throw new UnclosableOverlayError();
+        }
         await this.safeClick(close, "overlay.close", deadline);
       }
       // Do not use locator.evaluate here. Campaigns frequently re-render the
@@ -1407,6 +1506,7 @@ export class PrestamypeClient implements OpportunitySource {
       if (
         (error instanceof PageStructureError &&
           error.field === `interaction.panel.tab.${label}`) ||
+        error instanceof UnclosableOverlayError ||
         (error instanceof Error && error.name === "TimeoutError")
       ) {
         console.warn(
@@ -1449,6 +1549,7 @@ export class PrestamypeClient implements OpportunitySource {
       // into a monitor-wide PageStructureError.
       if (
         error instanceof PageStructureError ||
+        error instanceof UnclosableOverlayError ||
         (error instanceof Error && error.name === "TimeoutError")
       ) {
         console.warn("Panel already closed during cleanup");

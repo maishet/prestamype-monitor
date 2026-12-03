@@ -24,6 +24,7 @@ import {
   SessionExpiredError,
 } from "../../src/browser/errors.js";
 import type { MonitorConfig } from "../../src/domain/types.js";
+import { runtimeErrorKind } from "../../src/runtime/errors.js";
 
 const fixture = (name: string): string =>
   readFileSync(resolve("tests/fixtures/live", name), "utf8");
@@ -376,6 +377,155 @@ describe("PrestamypeClient scan", () => {
     } finally {
       await client.close();
     }
+  });
+
+  // 2026-12-03: a pop-up without a close control paused the monitor.
+  describe("with a pop-up that has no recognisable close control", () => {
+    function withPopUp(
+      fake: ReturnType<typeof createFakePage>,
+      state: { open: boolean; closable: boolean; text: string },
+    ) {
+      const original = fake.page.locator;
+      const click = vi.fn(async () => {
+        state.open = false;
+      });
+      fake.page.locator = (selector) => {
+        if (!selector.includes("generic-modal-overlay"))
+          return original(selector);
+        const control =
+          selector.includes("icon-close") || selector.includes("button");
+        return {
+          isVisible: async () => state.open && (!control || state.closable),
+          textContent: async () => (control ? "Cerrar" : state.text),
+          click,
+        };
+      };
+      return click;
+    }
+
+    it("goes on when the pop-up leaves by itself", async () => {
+      const fake = createFakePage();
+      const state = { open: true, closable: false, text: "Cargando" };
+      const click = withPopUp(fake, state);
+      const client = createClient(fake.page, {
+        sleep: async () => {
+          state.open = false;
+        },
+      });
+      try {
+        expect(
+          (await client.listEligibleOpportunities(config, {})).length,
+        ).toBeGreaterThan(0);
+        expect(click).not.toHaveBeenCalled();
+      } finally {
+        await client.close();
+      }
+    });
+
+    it("closes the pop-up once its close control renders", async () => {
+      const fake = createFakePage();
+      const state = { open: true, closable: false, text: "Campaña" };
+      const click = withPopUp(fake, state);
+      const client = createClient(fake.page, {
+        sleep: async () => {
+          state.closable = true;
+        },
+      });
+      try {
+        expect(
+          (await client.listEligibleOpportunities(config, {})).length,
+        ).toBeGreaterThan(0);
+        expect(click).toHaveBeenCalled();
+      } finally {
+        await client.close();
+      }
+    });
+
+    it("fails only this scan, and logs the pop-up, when it stays", async () => {
+      const fake = createFakePage();
+      const click = withPopUp(fake, {
+        open: true,
+        closable: false,
+        text: "Aviso nuevo",
+      });
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const client = createClient(fake.page);
+      try {
+        const error: unknown = await client
+          .listEligibleOpportunities(config, {})
+          .catch((caught: unknown) => caught);
+        expect(error).toBeInstanceOf(Error);
+        // PageStructureError would pause the monitor until a manual /recuperar.
+        expect(runtimeErrorKind(error)).toBe("RuntimeError");
+        expect(click).not.toHaveBeenCalled();
+        expect(warn).toHaveBeenCalledWith(
+          "Pop-up without a recognisable close control",
+          expect.stringContaining("Aviso nuevo"),
+        );
+      } finally {
+        warn.mockRestore();
+        await client.close();
+      }
+    });
+
+    it("still stops for a captcha that loads inside the pop-up", async () => {
+      const fake = createFakePage();
+      const state = { open: true, closable: false, text: "" };
+      withPopUp(fake, state);
+      const client = createClient(fake.page, {
+        sleep: async () => {
+          state.text = "Resuelve el captcha";
+        },
+      });
+      try {
+        await expect(
+          client.listEligibleOpportunities(config, {}),
+        ).rejects.toMatchObject({ name: "SessionChallengeError" });
+      } finally {
+        await client.close();
+      }
+    });
+
+    it.each([["panel-header"], ["Deudor"]])(
+      "keeps the opportunity when the pop-up appears before clicking %s",
+      async (target) => {
+        const fake = createFakePage();
+        const state = { open: false, closable: false, text: "Aviso nuevo" };
+        withPopUp(fake, state);
+        const locate = fake.page.locator;
+        let shown = false;
+        fake.page.locator = (selector) => {
+          const locator = locate(selector);
+          if (!selector.includes(target)) return locator;
+          return {
+            ...locator,
+            isVisible: async () => {
+              const visible = await locator.isVisible();
+              // Up for this click only.
+              if (visible && !shown) state.open = shown = true;
+              return visible;
+            },
+          };
+        };
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {
+          state.open = false;
+        });
+        const client = createClient(fake.page);
+        try {
+          expect(
+            (await client.listEligibleOpportunities(config, {})).length,
+          ).toBeGreaterThan(0);
+          expect(shown).toBe(true);
+          expect(warn).toHaveBeenCalledWith(
+            "Pop-up without a recognisable close control",
+            expect.any(String),
+          );
+        } finally {
+          warn.mockRestore();
+          await client.close();
+        }
+      },
+    );
   });
 
   it.each(["Campa�a de septiembre", "Campa�a X", "Aviso informativo"])(
