@@ -98,6 +98,10 @@ const STUCK_PAGE_GRACE_MS = 3_000;
  * already completed; the next scheduled scan will pick up the deferred rows.
  */
 const MAX_DETAIL_START_RESERVE_MS = 30_000;
+/** Scan time paging may not use: the rows already read still get evaluated. */
+const PAGING_RESERVE_MS = 5_000;
+/** A second click on "next" waits this long, so it needs that much time left. */
+const NEXT_PAGE_RETRY_MS = 8_000;
 /** A rendered return cell answers at once; longer means the row is gone. */
 const RETURN_CELL_TIMEOUT_MS = 2_000;
 /**
@@ -579,17 +583,37 @@ export class PrestamypeClient implements OpportunitySource {
     const seenThisScan = new Set<string>();
 
     const pageLimit = sortedByReturn ? MAX_PAGES : MAX_UNSORTED_PAGES;
+    const pagingDeadline = deadline - PAGING_RESERVE_MS;
+    // On 2026-12-02 a scan ran out of time on its way to page seven and threw
+    // away the six it had read. Any other error still fails the scan.
+    const stopPaging = (error: unknown, pageNumber: number): void => {
+      if (!(error instanceof ScanDeadlineError)) throw error;
+      console.warn(
+        "Out of time for further pages; keeping the pages already read",
+        JSON.stringify({ page: pageNumber }),
+      );
+    };
     for (
       let pageNumber = 1;
       pageNumber <= pageLimit && !exhausted;
       pageNumber += 1
     ) {
-      const html = await this.withDeadline(page.content(), deadline);
-      const rows = await this.hydrateOpportunityReturns(
-        page,
-        parseOpportunityRows(html),
-        deadline,
-      );
+      // Page one is the scan itself: running out of time there is a failure.
+      const readDeadline = pageNumber === 1 ? deadline : pagingDeadline;
+      let html: string;
+      let rows: OpportunityRow[];
+      try {
+        html = await this.withDeadline(page.content(), readDeadline);
+        rows = await this.hydrateOpportunityReturns(
+          page,
+          parseOpportunityRows(html),
+          readDeadline,
+        );
+      } catch (error) {
+        if (pageNumber === 1) throw error;
+        stopPaging(error, pageNumber);
+        break;
+      }
       const candidates: Array<{
         index: number;
         row: OpportunityRow;
@@ -700,13 +724,19 @@ export class PrestamypeClient implements OpportunitySource {
           );
         }
       }
-      if (
-        !exhausted &&
-        // No page past the limit is read, so do not wait for one to load.
-        (pageNumber === pageLimit ||
-          !(await this.goToNextPage(page, html, deadline, { partialOk: true })))
-      )
+      // No page past the limit is read, so do not wait for one to load.
+      if (exhausted || pageNumber === pageLimit) break;
+      try {
+        if (
+          !(await this.goToNextPage(page, html, pagingDeadline, {
+            partialOk: true,
+          }))
+        )
+          break;
+      } catch (error) {
+        stopPaging(error, pageNumber + 1);
         break;
+      }
     }
 
     console.info(
@@ -1524,7 +1554,7 @@ export class PrestamypeClient implements OpportunitySource {
       advanced === null &&
       partialOk &&
       pagerStayed() &&
-      this.now() < deadline
+      deadline - this.now() >= NEXT_PAGE_RETRY_MS
     ) {
       // Now and then the pager does not move at all and the table sits on the
       // same rows with nothing loading (twice on 2026-12-01): the click was
@@ -1536,7 +1566,7 @@ export class PrestamypeClient implements OpportunitySource {
       try {
         await this.safeClick(next, "pager.next.retry", deadline, true);
         started = this.now();
-        advanced = await waitForNextRange(8_000);
+        advanced = await waitForNextRange(NEXT_PAGE_RETRY_MS);
       } catch (error) {
         if (error instanceof ScanDeadlineError) throw error;
       }

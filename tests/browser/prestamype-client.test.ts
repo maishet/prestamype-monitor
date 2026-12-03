@@ -982,6 +982,74 @@ describe("PrestamypeClient scan", () => {
     }
   });
 
+  it.each([
+    {
+      late: "the click on next",
+      nextClickCostMs: 60_000,
+      warning: "Out of time for further pages; keeping the pages already read",
+    },
+    {
+      // 38 s + the 12 s wait leaves 5 s for paging: too little to click again.
+      late: "the wait for a pager that never moves",
+      nextClickCostMs: 38_000,
+      warning: "Next page did not render; keeping the pages already read",
+    },
+  ])(
+    "keeps the rows already read when time runs out during $late",
+    async ({ nextClickCostMs, warning }) => {
+      // Live 2026-12-02: the retry for page seven started with 5 s left, hit the
+      // scan deadline and threw away the 60 rows already read.
+      const board = fixture("opportunities-table-sin-tipo.html");
+      let clock = 1_000_000;
+      let nextClicks = 0;
+      const fake = createFakePage({
+        table: board,
+        onClick: (selector) => {
+          if (!selector.includes('aria-label="Página siguiente"')) return;
+          nextClicks += 1;
+          clock += nextClickCostMs;
+        },
+      });
+      const warn = vi
+        .spyOn(console, "warn")
+        .mockImplementation(() => undefined);
+      const info = vi
+        .spyOn(console, "info")
+        .mockImplementation(() => undefined);
+      const client = createClient(fake.page, {
+        now: () => clock,
+        sleep: async (milliseconds: number) => {
+          clock += milliseconds;
+        },
+        deadlineMs: 60_000,
+      });
+      client.beginScan();
+      try {
+        await expect(
+          client.listEligibleOpportunities(
+            {
+              ...config,
+              allowedRisks: [],
+              minimumAnnualReturnPct: 1,
+              minimumProtectedAnnualReturnPct: 1,
+            },
+            {},
+          ),
+        ).resolves.toEqual([]);
+        expect(nextClicks).toBe(1);
+        expect(info).toHaveBeenCalledWith(
+          "Opportunities scanned",
+          expect.stringContaining('"scanned":10,'),
+        );
+        expect(warn).toHaveBeenCalledWith(warning, expect.anything());
+      } finally {
+        await client.close();
+        warn.mockRestore();
+        info.mockRestore();
+      }
+    },
+  );
+
   it("clicks next once more when the pager did not move at all", async () => {
     // Live 2026-12-01: twice the pager stayed on its rows with nothing loading.
     const board = fixture("opportunities-table-sin-tipo.html").replace(
