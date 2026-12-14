@@ -13,6 +13,7 @@
     "lint": "eslint .",
     "format:check": "prettier --check .",
     "auth:capture": "node --import tsx src/cli/capture-session.ts",
+    "logs": "node --import tsx src/cli/scan-logs.ts",
     "dry-run": "node --import tsx src/cli/dry-run.ts",
     "telegram:test": "node scripts/test-telegram.mjs",
     "telegram:list-chats": "node scripts/telegram-list-chats.mjs",

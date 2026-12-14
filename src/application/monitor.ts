@@ -53,6 +53,8 @@ export interface MonitorDependencies {
 }
 
 const PORTFOLIO_REFRESH_RETRY_DELAY_MS = 24 * 60 * 60 * 1_000;
+/** A busy scan left no time for it; a quieter one soon will. */
+const PORTFOLIO_DEADLINE_RETRY_DELAY_MS = 60 * 60 * 1_000;
 
 export interface MonitorRunInput {
   readonly owner: string;
@@ -129,7 +131,6 @@ function errorWithCause(error: unknown, fallback: string): Error {
 
 function isCriticalPortfolioRefreshError(error: unknown): boolean {
   return (
-    error instanceof ScanDeadlineError ||
     error instanceof SessionChallengeError ||
     error instanceof SessionExpiredError ||
     error instanceof RateLimitError
@@ -239,8 +240,15 @@ export async function runMonitor(
         portfolioRefreshed = true;
       } catch (error) {
         if (isCriticalPortfolioRefreshError(error)) throw error;
+        // The opportunities were read before this and need no more browser, so
+        // running out of time here must not discard them: unsaved, the next
+        // scan would open them all again and run out of time again.
+        const outOfTime = error instanceof ScanDeadlineError;
         const retryAfter = new Date(
-          now.getTime() + PORTFOLIO_REFRESH_RETRY_DELAY_MS,
+          now.getTime() +
+            (outOfTime
+              ? PORTFOLIO_DEADLINE_RETRY_DELAY_MS
+              : PORTFOLIO_REFRESH_RETRY_DELAY_MS),
         ).toISOString();
         const errorType =
           error instanceof Error &&
@@ -254,7 +262,7 @@ export async function runMonitor(
         try {
           await dependencies.deferPortfolioRefresh(
             retryAfter,
-            dependencies.refreshPortfolio === true,
+            dependencies.refreshPortfolio === true && !outOfTime,
           );
         } catch {
           console.warn("Could not persist portfolio refresh backoff");

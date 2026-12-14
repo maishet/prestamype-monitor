@@ -135,10 +135,10 @@ describe("scan Lambda handler", () => {
           repository,
           notifier: { send: vi.fn() },
           createSource: async () => ({
-            getPortfolio: async () => {
+            getPortfolio: vi.fn(),
+            listEligibleOpportunities: async () => {
               throw new ScanDeadlineError();
             },
-            listEligibleOpportunities: async () => [],
             close,
           }),
           config: CONFIG.monitor,

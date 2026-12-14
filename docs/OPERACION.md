@@ -69,6 +69,16 @@ límite de solicitudes permanecen bloqueadas y requieren revisión explícita.
 
 ## Diagnóstico AWS
 
+Resumen de los escaneos, una línea por cada uno, en hora de Lima:
+
+```powershell
+npm run logs            # última hora
+npm run logs 5h         # también 30m, 2d… (se conservan 7 días)
+npm run logs 20m detalle
+```
+
+`✅` terminó bien, `❌` falló (la línea dice si hay que hacer algo), `⏸️` no escaneó, `⏳` sigue en curso. `detalle` muestra los logs completos. Para consultar AWS directamente:
+
 ```powershell
 aws cloudformation describe-stacks --stack-name prestamype-monitor --region sa-east-1
 aws logs tail /aws/lambda/prestamype-monitor-scan --region sa-east-1 --since 10m --format short

@@ -115,6 +115,8 @@ const RETURN_CELL_TIMEOUT_MS = 2_000;
  * loading row (five 8 s waits in a row) and opened again on the next clean page.
  */
 const PANEL_FAILURES_PER_PAGE = 2;
+/** The close button either takes the click at once or the panel is leaving. */
+const PANEL_CLOSE_TIMEOUT_MS = 2_000;
 /** How long the browser gets to shut itself down before it is killed. */
 const CLEANUP_BUDGET_MS = 3_000;
 /** How long reading or storing a renewed session may hold the scan up. */
@@ -134,6 +136,7 @@ export interface LocatorLike {
   click(options?: {
     force?: boolean;
     position?: { x: number; y: number };
+    timeout?: number;
   }): Promise<void>;
   isVisible(): Promise<boolean>;
   isChecked?(): Promise<boolean>;
@@ -964,6 +967,7 @@ export class PrestamypeClient implements OpportunitySource {
     purpose: string,
     deadline: number,
     force = false,
+    timeout?: number,
   ): Promise<void> {
     this.ensureDeadline(deadline);
     if (purpose !== "overlay.close" && this.page !== null) {
@@ -973,10 +977,11 @@ export class PrestamypeClient implements OpportunitySource {
     // for the full locator timeout on an element that may not exist at all.
     if (!(await this.withDeadline(locator.isVisible(), deadline)))
       throw new PageStructureError("MISSING_FIELD", `interaction.${purpose}`);
-    const label = await this.withDeadline(locator.textContent(), deadline);
+    const limit = timeout === undefined ? {} : { timeout };
+    const label = await this.withDeadline(locator.textContent(limit), deadline);
     assertAllowedInteraction({ kind: "click", name: label ?? "" });
     await this.withDeadline(
-      locator.click(force ? { force: true } : undefined),
+      locator.click(force ? { force: true, ...limit } : limit),
       deadline,
     );
   }
@@ -1556,7 +1561,13 @@ export class PrestamypeClient implements OpportunitySource {
     );
     try {
       if (await this.withDeadline(close.isVisible(), deadline)) {
-        await this.safeClick(close, "panel.close", deadline);
+        await this.safeClick(
+          close,
+          "panel.close",
+          deadline,
+          true,
+          PANEL_CLOSE_TIMEOUT_MS,
+        );
         // The slide-over animates out. Clicking the next row while it is still
         // there lands on its overlay, and its content still parses as a panel.
         if (

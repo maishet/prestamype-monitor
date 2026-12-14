@@ -479,6 +479,33 @@ describe("PrestamypeClient scan", () => {
     });
   });
 
+  // One close in four or five sat on Playwright's 12 s until 2026-12-14.
+  it("forces the panel's close button and gives it two seconds", async () => {
+    const fake = createFakePage();
+    const original = fake.page.locator;
+    const closes: unknown[] = [];
+    const wrap = (locator: LocatorLike): LocatorLike => ({
+      ...locator,
+      click: async (options) => {
+        closes.push(options);
+        await locator.click(options);
+      },
+    });
+    fake.page.locator = (selector) =>
+      selector.includes("panel-header")
+        ? wrap(original(selector))
+        : original(selector);
+    const client = createClient(fake.page);
+    try {
+      await client.listEligibleOpportunities(config, {});
+      expect(closes.length).toBeGreaterThan(0);
+      for (const options of closes)
+        expect(options).toEqual({ force: true, timeout: 2_000 });
+    } finally {
+      await client.close();
+    }
+  });
+
   // 2026-12-14: opening a panel began to put the auction's id in the address.
   it("reads a panel that moves the address to the opportunity's own path", async () => {
     const board = "https://www.prestamype.com/app/inversionista/oportunidades";

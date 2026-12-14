@@ -342,23 +342,38 @@ describe("runMonitor", () => {
     expect(context.notifier.send).toHaveBeenCalledOnce();
   });
 
-  it("does not continue when the shared scan deadline expires during portfolio refresh", async () => {
-    const context = setup();
-    vi.mocked(context.source.getPortfolio).mockRejectedValue(
-      new ScanDeadlineError(),
-    );
+  // 2026-12-14: six opportunities were read, the weekly refresh ran out of time
+  // and all six were thrown away, for the next scan to do the same.
+  it.each([
+    ["an automatic", false],
+    ["a requested", true],
+  ])(
+    "evaluates what was read when %s portfolio refresh runs out of time",
+    async (_name, requested) => {
+      const context = setup();
+      context.dependencies.refreshPortfolio = requested;
+      vi.mocked(context.source.getPortfolio).mockRejectedValue(
+        new ScanDeadlineError(),
+      );
 
-    await expect(
-      runMonitor(context.dependencies, {
-        owner: "run",
-        lockTtlSeconds: 60,
-        alertLeaseSeconds: 30,
-      }),
-    ).rejects.toBeInstanceOf(ScanDeadlineError);
+      await expect(
+        runMonitor(context.dependencies, {
+          owner: "run",
+          lockTtlSeconds: 60,
+          alertLeaseSeconds: 30,
+        }),
+      ).resolves.toMatchObject({ acquired: true, evaluated: 1 });
 
-    expect(context.notifier.send).not.toHaveBeenCalled();
-    expect(context.dependencies.deferPortfolioRefresh).not.toHaveBeenCalled();
-  });
+      // Soon again, and a refresh somebody asked for is still owed.
+      const now = context.dependencies.clock!();
+      expect(
+        context.dependencies.deferPortfolioRefresh,
+      ).toHaveBeenCalledExactlyOnceWith(
+        new Date(now.getTime() + 60 * 60 * 1_000).toISOString(),
+        false,
+      );
+    },
+  );
 
   it("keeps one key for an auction no matter what changes about it", () => {
     const base = alertIdentityKeys(opportunity)[0];
