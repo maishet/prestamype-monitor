@@ -44,6 +44,9 @@ jobs:
       - uses: aws-actions/setup-sam@v3
         with:
           use-installer: true
+          # 1.175.0 asks for cloudformation:DescribeStackResource, which the
+          # deploy role does not grant.
+          version: 1.174.1
       - uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}

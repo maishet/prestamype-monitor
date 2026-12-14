@@ -217,6 +217,17 @@ function assertOpportunityIntegers(opportunity: Opportunity): void {
   }
 }
 
+function sessionItem(payload: EncryptedSession) {
+  rejectReservedFields(payload);
+  const sessionPayload = { ...payload };
+  assertDynamoSerializable(sessionPayload);
+  if (payload.schemaVersion !== 1) throw invalidInput();
+  const item = { ...sessionPayload, ...SESSION_KEY };
+  assertDynamoSerializable(item);
+  assertFinalItemKeys(item);
+  return item;
+}
+
 function isConditionalFailure(error: unknown): boolean {
   try {
     return (
@@ -738,22 +749,35 @@ export class DynamoRepository implements MonitorRepository, SessionStore {
     options?: { signal: AbortSignal },
   ): Promise<void> {
     try {
-      rejectReservedFields(payload);
-      const sessionPayload = { ...payload };
-      assertDynamoSerializable(sessionPayload);
-      if (payload.schemaVersion !== 1) throw invalidInput();
-      const item = { ...sessionPayload, ...SESSION_KEY };
-      assertDynamoSerializable(item);
-      assertFinalItemKeys(item);
       await this.#send(
         new PutCommand({
           TableName: this.#tableName,
-          Item: item,
+          Item: sessionItem(payload),
         }),
         options?.signal,
       );
     } catch (error) {
       wrap(error);
+    }
+  }
+
+  async replaceEncryptedSession(
+    payload: EncryptedSession,
+    previousIv: string,
+  ): Promise<boolean> {
+    try {
+      await this.#send(
+        new PutCommand({
+          TableName: this.#tableName,
+          Item: sessionItem(payload),
+          ConditionExpression: "iv = :previous",
+          ExpressionAttributeValues: { ":previous": previousIv },
+        }),
+      );
+      return true;
+    } catch (error) {
+      if (isConditionalFailure(error)) return false;
+      return wrap(error);
     }
   }
 

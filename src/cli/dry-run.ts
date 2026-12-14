@@ -351,10 +351,26 @@ async function runLive(
     } else {
       const { PrestamypeClient } =
         await import("../browser/prestamype-client.js");
+      const { sessionRenewer } = await import("../security/session-renewal.js");
+      const { store } = adapter;
       source = new PrestamypeClient({
         storageState,
         launcher: adapter.launcher,
         deadlineMs: timeoutMs,
+        // Loading the site can use up the stored session's one-time renewal;
+        // without this a dry run would sign the real monitor out.
+        ...(store.replaceEncryptedSession === undefined
+          ? {}
+          : {
+              onSessionRenewed: sessionRenewer(
+                {
+                  replaceEncryptedSession:
+                    store.replaceEncryptedSession.bind(store),
+                },
+                adapter.key,
+                encrypted,
+              ),
+            }),
       });
     }
     const config = adapter.config ?? DEFAULT_CONFIG;

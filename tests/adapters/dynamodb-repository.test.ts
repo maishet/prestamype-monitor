@@ -566,6 +566,34 @@ describe("DynamoRepository", () => {
     ).not.toContain("SECRET");
   });
 
+  it("replaces a session only while it is still the one that was loaded", async () => {
+    const payload: EncryptedSession = {
+      schemaVersion: 1,
+      iv: "bmV3",
+      ciphertext: "SECRET",
+      authTag: "dGFn",
+    };
+    const aws = client({});
+    const repository = new DynamoRepository({ client: aws, tableName });
+    await expect(
+      repository.replaceEncryptedSession(payload, "b2xk"),
+    ).resolves.toBe(true);
+    expect((aws.send.mock.calls[0]![0] as PutCommand).input).toMatchObject({
+      Item: { PK: "SESSION", SK: "PRESTAMYPE", ...payload },
+      ConditionExpression: "iv = :previous",
+      ExpressionAttributeValues: { ":previous": "b2xk" },
+    });
+
+    aws.send.mockRejectedValueOnce(conditionalFailure());
+    await expect(
+      repository.replaceEncryptedSession(payload, "b2xk"),
+    ).resolves.toBe(false);
+    aws.send.mockRejectedValueOnce(new Error("throttled"));
+    await expect(
+      repository.replaceEncryptedSession(payload, "b2xk"),
+    ).rejects.toBeInstanceOf(DynamoRepositoryError);
+  });
+
   it("reads/writes config and atomically increments typed monthly usage", async () => {
     const aws = client(
       { Item: { PK: "CONFIG", SK: "MONITOR", enabled: true } },

@@ -17,6 +17,7 @@ import { formatLimaDateTime } from "../notifications/lima-time.js";
 import { formatTechnicalAlert } from "../notifications/telegram-message.js";
 import { decryptSession as decryptStoredSession } from "../security/session-crypto.js";
 import { redactSensitiveText } from "../security/redaction.js";
+import { sessionRenewer } from "../security/session-renewal.js";
 import {
   LambdaRuntimeError,
   runtimeErrorKind,
@@ -697,11 +698,27 @@ function createProductionHandler(): ReturnType<typeof createScanHandler> {
           token: secrets.telegramToken,
           chatId: secrets.telegramChatId,
         }),
-        createSource: async () =>
-          new PrestamypeClient({
-            storageState: storageState as object,
+        createSource: async () => {
+          // Read again now that this run holds the lock: the previous scan may
+          // have renewed the session since, and the old one works only once.
+          const stored = await repository.loadEncryptedSession({ signal });
+          return new PrestamypeClient({
+            storageState:
+              stored === null
+                ? (storageState as object)
+                : decryptStoredSession(stored, secrets.sessionKey),
             deadlineMs: Math.max(1, Math.min(100_000, budgetMs)),
-          }),
+            ...(stored === null
+              ? {}
+              : {
+                  onSessionRenewed: sessionRenewer(
+                    repository,
+                    secrets.sessionKey,
+                    stored,
+                  ),
+                }),
+          });
+        },
         config,
         ...(portfolioCache?.snapshot !== undefined &&
         typeof portfolioCache.refreshedAt === "string"

@@ -73,6 +73,9 @@ const PROTECTED_PATHS = new Set([
   "/app/inversionista/reportes",
   "/app/inversionista/dashboard",
 ]);
+/** Where the board goes while an opportunity's panel is open. */
+const OPPORTUNITY_PATH =
+  /^\/app\/inversionista\/oportunidades\/[0-9a-f]{24}\/?$/iu;
 
 /**
  * Never click anything that could move money. This is checked against the
@@ -114,6 +117,10 @@ const RETURN_CELL_TIMEOUT_MS = 2_000;
 const PANEL_FAILURES_PER_PAGE = 2;
 /** How long the browser gets to shut itself down before it is killed. */
 const CLEANUP_BUDGET_MS = 3_000;
+/** How long reading or storing a renewed session may hold the scan up. */
+const SESSION_RENEWAL_BUDGET_MS = 2_000;
+/** httpOnly cookies that carry the session; a renewal replaces both. */
+const SESSION_COOKIES = ["jwt_main", "refresh_token"] as const;
 /** A pop-up may render before its close control, or be on its way out. */
 const OVERLAY_GRACE_POLLS = 8;
 const OVERLAY_GRACE_POLL_MS = 250;
@@ -179,6 +186,7 @@ export interface DialogLike {
 export interface BrowserContextLike {
   newPage(): Promise<PageLike>;
   close(): Promise<void>;
+  cookies?(): Promise<Array<{ name: string; value: string }>>;
   setDefaultTimeout?(timeoutMs: number): void;
 }
 
@@ -204,6 +212,8 @@ export interface PrestamypeClientOptions {
   now?: () => number;
   deadlineMs?: number;
   sleep?: (milliseconds: number) => Promise<void>;
+  /** Receives the storage state each time the site renews the session. */
+  onSessionRenewed?: (storageState: object) => Promise<void>;
 }
 
 /**
@@ -389,9 +399,12 @@ export class PrestamypeClient implements OpportunitySource {
   private cleanupScheduled = false;
   private scanDeadline: number | null = null;
   private observedBalanceCents: number | null = null;
+  private sessionTokens: string | null;
   private readonly requestCounts = new Map<string, number>();
   constructor(private readonly options: PrestamypeClientOptions) {
     this.launcher = options.launcher ?? productionLauncher;
+    const { cookies } = options.storageState as { cookies?: unknown };
+    this.sessionTokens = sessionTokens(Array.isArray(cookies) ? cookies : []);
     this.now = options.now ?? Date.now;
     this.deadlineMs = options.deadlineMs ?? 25_000;
     this.sleep =
@@ -1257,6 +1270,16 @@ export class PrestamypeClient implements OpportunitySource {
    * out of budget returns null and is the caller's problem, never an error.
    */
   private async waitForContent(
+    ...args: Parameters<PrestamypeClient["pollContent"]>
+  ): Promise<string | null> {
+    try {
+      return await this.pollContent(...args);
+    } finally {
+      await this.keepRenewedSession();
+    }
+  }
+
+  private async pollContent(
     page: PageLike,
     label: string,
     ready: (html: string) => boolean,
@@ -1726,10 +1749,12 @@ export class PrestamypeClient implements OpportunitySource {
   private async closeResources(): Promise<void> {
     if (this.resourcesClosePromise !== null) return this.resourcesClosePromise;
     const browser = this.browser;
+    const context = this.context;
     this.page = null;
     this.context = null;
     this.browser = null;
     this.resourcesClosePromise = (async () => {
+      await this.keepRenewedSession(context);
       // Closing the browser closes its contexts and pages with it, so this is
       // the only step worth taking. Closing them separately first was not
       // merely redundant: the context close is what hangs, and abandoning the
@@ -1873,10 +1898,16 @@ export class PrestamypeClient implements OpportunitySource {
     // content. Waiting for `load` as well made a slow third-party resource
     // burn the whole 12 s navigation budget before the table could appear.
     const options = { waitUntil: "domcontentloaded" } as const;
-    let response = await this.withDeadline(
-      page.goto(url.href, options),
-      deadline,
-    );
+    let response: Awaited<ReturnType<PageLike["goto"]>>;
+    try {
+      response = await this.withDeadline(
+        page.goto(url.href, options),
+        deadline,
+      );
+    } finally {
+      // The site may renew the session on the document request itself.
+      await this.keepRenewedSession();
+    }
     let status = response?.status();
     console.info("Navigated", JSON.stringify({ path, status: status ?? null }));
     if (status !== undefined && status >= 500) {
@@ -1921,7 +1952,7 @@ export class PrestamypeClient implements OpportunitySource {
     // blame the page once it has stayed unrecognisable for a while.
     for (let poll = 0; ; poll += 1) {
       this.assertNotLogin(page);
-      if (!PROTECTED_PATHS.has(new URL(page.url()).pathname))
+      if (!isProtectedPath(new URL(page.url()).pathname))
         throw new PageStructureError("MISSING_FIELD", "authenticatedPage");
       const html = await this.readContent(page, deadline);
       this.assertNotLogin(page);
@@ -1935,6 +1966,47 @@ export class PrestamypeClient implements OpportunitySource {
       if (poll >= AUTHENTICATION_POLLS)
         throw new PageStructureError("MISSING_FIELD", "authenticatedPage");
       await this.withDeadline(this.sleep(AUTHENTICATION_POLL_MS), deadline);
+    }
+  }
+
+  /**
+   * Hands over the session when the site has renewed it.
+   *
+   * Since 2026-12-14 the access token lasts 15 minutes and each refresh token
+   * works once, so the stored session is spent by the first scan that renews
+   * it. Called after every navigation and wait rather than only on close: a
+   * hard timeout leaves the close running behind a Lambda that may freeze.
+   * Never fails the scan, which can finish on the session it has.
+   */
+  private async keepRenewedSession(
+    context: BrowserContextLike | null = this.context,
+  ): Promise<void> {
+    const { onSessionRenewed, storageState } = this.options;
+    if (onSessionRenewed === undefined || context?.cookies === undefined)
+      return;
+    try {
+      const cookies = await this.withDeadline(
+        context.cookies(),
+        this.now() + SESSION_RENEWAL_BUDGET_MS,
+      );
+      const tokens = sessionTokens(cookies);
+      // Signed out: what is stored is at least no worse.
+      if (tokens === null || tokens === this.sessionTokens) return;
+      const { origins } = storageState as { origins?: unknown };
+      await this.withDeadline(
+        onSessionRenewed({ cookies, origins: origins ?? [] }),
+        this.now() + SESSION_RENEWAL_BUDGET_MS,
+      );
+      this.sessionTokens = tokens;
+      console.info("Renewed session stored");
+    } catch (error) {
+      // The name only: a message could quote what was being stored.
+      console.error(
+        "Renewed session could not be stored",
+        JSON.stringify({
+          error: error instanceof Error ? error.name : "unknown",
+        }),
+      );
     }
   }
 
@@ -2159,7 +2231,21 @@ function toOpportunity(
 function isAllowedNavigation(url: URL): boolean {
   if (url.origin !== ORIGIN || url.username !== "" || url.password !== "")
     return false;
-  return PROTECTED_PATHS.has(url.pathname) || isLoginPath(url);
+  return isProtectedPath(url.pathname) || isLoginPath(url);
+}
+
+function isProtectedPath(pathname: string): boolean {
+  return PROTECTED_PATHS.has(pathname) || OPPORTUNITY_PATH.test(pathname);
+}
+
+/** The session cookies' values as one comparable string; null without both. */
+function sessionTokens(
+  cookies: ReadonlyArray<{ name: string; value: string }>,
+): string | null {
+  const values = SESSION_COOKIES.map(
+    (name) => cookies.find((cookie) => cookie.name === name)?.value ?? "",
+  );
+  return values.includes("") ? null : JSON.stringify(values);
 }
 
 function isLoginPath(url: URL): boolean {

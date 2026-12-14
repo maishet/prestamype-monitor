@@ -71,4 +71,9 @@ export interface SessionStore {
     payload: EncryptedSession,
     options?: { signal: AbortSignal },
   ): Promise<void>;
+  /** Saves over the session with that iv; false when another one took its place. */
+  replaceEncryptedSession?(
+    payload: EncryptedSession,
+    previousIv: string,
+  ): Promise<boolean>;
 }

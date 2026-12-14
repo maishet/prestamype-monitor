@@ -479,6 +479,168 @@ describe("PrestamypeClient scan", () => {
     });
   });
 
+  // 2026-12-14: opening a panel began to put the auction's id in the address.
+  it("reads a panel that moves the address to the opportunity's own path", async () => {
+    const board = "https://www.prestamype.com/app/inversionista/oportunidades";
+    const fake = createFakePage({
+      onClick: (selector) => {
+        if (selector.includes("cell-content"))
+          fake.setUrl(`${board}/64b7f0c2a1d3e4f5a6b7c8d9`);
+        else if (selector.includes("icon-close")) fake.setUrl(board);
+      },
+    });
+    const client = createClient(fake.page);
+    try {
+      expect(
+        (await client.listEligibleOpportunities(config, {})).length,
+      ).toBeGreaterThan(0);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("still rejects an address under the board that is no opportunity", async () => {
+    const fake = createFakePage({
+      onClick: (selector) => {
+        if (selector.includes("cell-content"))
+          fake.setUrl(
+            "https://www.prestamype.com/app/inversionista/oportunidades/otra-cosa",
+          );
+      },
+    });
+    const client = createClient(fake.page);
+    try {
+      await expect(
+        client.listEligibleOpportunities(config, {}),
+      ).rejects.toMatchObject({ field: "authenticatedPage" });
+    } finally {
+      await client.close();
+    }
+  });
+
+  // Since 2026-12-14 the access token lasts 15 minutes and each refresh token
+  // works once: a renewal that is not stored signs the monitor out for good.
+  describe("when the site renews the session", () => {
+    const cookie = (name: string, value: string) => ({ name, value });
+    const origins = [
+      { origin: "https://www.prestamype.com", localStorage: [] },
+    ];
+
+    function renewingClient(
+      cookies: () => Array<{ name: string; value: string }>,
+      onSessionRenewed: (state: object) => Promise<void>,
+      page = createFakePage().page,
+    ) {
+      return new PrestamypeClient({
+        launcher: {
+          launch: async () => ({
+            newContext: async () => ({
+              newPage: async () => page,
+              close: async () => undefined,
+              cookies: async () => cookies(),
+            }),
+            close: async () => undefined,
+          }),
+        },
+        storageState: {
+          cookies: [cookie("jwt_main", "old"), cookie("refresh_token", "old")],
+          origins,
+        },
+        deadlineMs: 60_000,
+        sleep: async () => undefined,
+        onSessionRenewed,
+      });
+    }
+
+    it("stores each renewal once, as soon as it happens", async () => {
+      let value = "old";
+      const fake = createFakePage({
+        onClick: (selector) => {
+          if (selector.includes("cell-content")) value = "third";
+        },
+      });
+      const goto = fake.page.goto;
+      fake.page.goto = async (...args) => {
+        value = "second";
+        return goto(...args);
+      };
+      const renewed = vi.fn(async (_state: object) => void _state);
+      const client = renewingClient(
+        () => [cookie("jwt_main", value), cookie("refresh_token", value)],
+        renewed,
+        fake.page,
+      );
+      await client.listEligibleOpportunities(config, {});
+      // Both already stored before close, which a hard timeout can skip.
+      expect(renewed.mock.calls.map(([state]) => state)).toEqual(
+        ["second", "third"].map((stored) => ({
+          cookies: [
+            cookie("jwt_main", stored),
+            cookie("refresh_token", stored),
+          ],
+          origins,
+        })),
+      );
+      await client.close();
+      expect(renewed).toHaveBeenCalledTimes(2);
+    });
+
+    it("stores a renewal even when the navigation that brought it fails", async () => {
+      let value = "old";
+      const fake = createFakePage();
+      fake.page.goto = async () => {
+        value = "second";
+        throw new Error("navigation failed");
+      };
+      const renewed = vi.fn(async () => undefined);
+      const client = renewingClient(
+        () => [cookie("jwt_main", value), cookie("refresh_token", value)],
+        renewed,
+        fake.page,
+      );
+      await expect(
+        client.listEligibleOpportunities(config, {}),
+      ).rejects.toThrow("navigation failed");
+      expect(renewed).toHaveBeenCalledOnce();
+      await client.close();
+    });
+
+    it.each([
+      [
+        "it did not change",
+        [cookie("jwt_main", "old"), cookie("refresh_token", "old")],
+      ],
+      ["the site signed it out", []],
+    ])("stores nothing when %s", async (_name, cookies) => {
+      const renewed = vi.fn(async () => undefined);
+      const client = renewingClient(() => cookies, renewed);
+      await client.listEligibleOpportunities(config, {});
+      await client.close();
+      expect(renewed).not.toHaveBeenCalled();
+    });
+
+    it("keeps scanning, and tries again, when storing fails", async () => {
+      const renewed = vi
+        .fn(async () => undefined)
+        .mockRejectedValueOnce(new Error("refresh=SECRET"));
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      const client = renewingClient(
+        () => [cookie("jwt_main", "new"), cookie("refresh_token", "new")],
+        renewed,
+      );
+      try {
+        expect(
+          (await client.listEligibleOpportunities(config, {})).length,
+        ).toBeGreaterThan(0);
+        expect(renewed).toHaveBeenCalledTimes(2);
+        expect(JSON.stringify(error.mock.calls)).not.toContain("SECRET");
+      } finally {
+        error.mockRestore();
+        await client.close();
+      }
+    });
+  });
+
   // 2026-12-03: a pop-up without a close control paused the monitor.
   describe("with a pop-up that has no recognisable close control", () => {
     function withPopUp(
