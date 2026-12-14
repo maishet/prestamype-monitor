@@ -115,7 +115,7 @@ const RETURN_CELL_TIMEOUT_MS = 2_000;
  * loading row (five 8 s waits in a row) and opened again on the next clean page.
  */
 const PANEL_FAILURES_PER_PAGE = 2;
-/** The close button either takes the click at once or the panel is leaving. */
+/** Long enough for the panel to finish sliding in under its close button. */
 const PANEL_CLOSE_TIMEOUT_MS = 2_000;
 /** How long the browser gets to shut itself down before it is killed. */
 const CLEANUP_BUDGET_MS = 3_000;
@@ -145,7 +145,11 @@ export interface LocatorLike {
   nth?(index: number): LocatorLike;
   first?(): LocatorLike;
   locator?(selector: string): LocatorLike;
-  dispatchEvent?(type: string): Promise<void>;
+  dispatchEvent?(
+    type: string,
+    eventInit?: undefined,
+    options?: { timeout?: number },
+  ): Promise<void>;
   evaluate?<T>(
     fn: (
       element: {
@@ -1512,7 +1516,12 @@ export class PrestamypeClient implements OpportunitySource {
         company: panelCompanyName(content),
       }),
     );
-    if (html === null) throw new PageStructureError("MISSING_FIELD", "panel");
+    if (html === null) {
+      // It may be open all the same, half-filled or with another row's auction,
+      // and would take the clicks meant for the board.
+      await this.closePanel(page, deadline);
+      throw new PageStructureError("MISSING_FIELD", "panel");
+    }
   }
 
   private async openPanelTab(
@@ -1561,13 +1570,40 @@ export class PrestamypeClient implements OpportunitySource {
     );
     try {
       if (await this.withDeadline(close.isVisible(), deadline)) {
-        await this.safeClick(
-          close,
-          "panel.close",
-          deadline,
-          true,
-          PANEL_CLOSE_TIMEOUT_MS,
-        );
+        try {
+          await this.safeClick(
+            close,
+            "panel.close",
+            deadline,
+            false,
+            PANEL_CLOSE_TIMEOUT_MS,
+          );
+        } catch (error) {
+          // Only for a click that could not land: a label the guard refused, or
+          // a pop-up in the way, is no reason to click by other means.
+          if (
+            close.dispatchEvent === undefined ||
+            !(error instanceof Error) ||
+            !(
+              error.name === "TimeoutError" ||
+              /outside of the viewport/iu.test(error.message)
+            )
+          )
+            throw error;
+          // Now and then the panel never finishes sliding in and its button
+          // stays outside the viewport, where no pointer reaches it. Left open
+          // it swallows the next clicks on the board, so the event goes to the
+          // button itself.
+          console.warn(
+            "Panel close button out of reach; dispatching the click",
+          );
+          await this.withDeadline(
+            close.dispatchEvent("click", undefined, {
+              timeout: PANEL_CLOSE_TIMEOUT_MS,
+            }),
+            deadline,
+          );
+        }
         // The slide-over animates out. Clicking the next row while it is still
         // there lands on its overlay, and its content still parses as a panel.
         if (
@@ -1583,17 +1619,16 @@ export class PrestamypeClient implements OpportunitySource {
       }
     } catch (error) {
       // Cleanup is idempotent: a failed panel load may already have removed
-      // the slide-over before finally{} runs. Never turn that harmless state
-      // into a monitor-wide PageStructureError.
-      if (
-        error instanceof PageStructureError ||
-        error instanceof UnclosableOverlayError ||
-        (error instanceof Error && error.name === "TimeoutError")
-      ) {
-        console.warn("Panel already closed during cleanup");
-        return;
-      }
-      throw error;
+      // the slide-over before finally{} runs. Whatever else goes wrong here, the
+      // opportunity is already read: on 2026-12-14 a button outside the viewport
+      // failed the whole scan.
+      if (endsScan(error)) throw error;
+      console.warn(
+        "Panel could not be closed; continuing",
+        JSON.stringify({
+          error: error instanceof Error ? error.name : "unknown",
+        }),
+      );
     }
   }
 
@@ -2243,6 +2278,16 @@ function isAllowedNavigation(url: URL): boolean {
   if (url.origin !== ORIGIN || url.username !== "" || url.password !== "")
     return false;
   return isProtectedPath(url.pathname) || isLoginPath(url);
+}
+
+/** Errors no later row or page can recover from. */
+function endsScan(error: unknown): boolean {
+  return (
+    error instanceof ScanDeadlineError ||
+    error instanceof SessionExpiredError ||
+    error instanceof SessionChallengeError ||
+    error instanceof RateLimitError
+  );
 }
 
 function isProtectedPath(pathname: string): boolean {

@@ -479,31 +479,168 @@ describe("PrestamypeClient scan", () => {
     });
   });
 
-  // One close in four or five sat on Playwright's 12 s until 2026-12-14.
-  it("forces the panel's close button and gives it two seconds", async () => {
-    const fake = createFakePage();
-    const original = fake.page.locator;
-    const closes: unknown[] = [];
-    const wrap = (locator: LocatorLike): LocatorLike => ({
-      ...locator,
-      click: async (options) => {
-        closes.push(options);
-        await locator.click(options);
-      },
-    });
-    fake.page.locator = (selector) =>
-      selector.includes("panel-header")
-        ? wrap(original(selector))
-        : original(selector);
-    const client = createClient(fake.page);
-    try {
-      await client.listEligibleOpportunities(config, {});
-      expect(closes.length).toBeGreaterThan(0);
-      for (const options of closes)
-        expect(options).toEqual({ force: true, timeout: 2_000 });
-    } finally {
-      await client.close();
+  // The panel slides in, and one close in four or five found its button still
+  // outside the viewport: 12 s lost, and a panel left covering the board.
+  describe("closing the panel", () => {
+    const outside = new Error(
+      "locator.click: Element is outside of the viewport",
+    );
+
+    function withCloseButton(
+      fake: ReturnType<typeof createFakePage>,
+      click: (real: LocatorLike) => Promise<void>,
+      dispatch: (real: LocatorLike) => Promise<void>,
+    ) {
+      const original = fake.page.locator;
+      const clicks: unknown[] = [];
+      const dispatched: string[] = [];
+      fake.page.locator = (selector) => {
+        const real = original(selector);
+        if (!selector.includes("panel-header")) return real;
+        return {
+          ...real,
+          click: async (options) => {
+            clicks.push(options);
+            await click(real);
+          },
+          dispatchEvent: async (type) => {
+            dispatched.push(type);
+            await dispatch(real);
+          },
+        };
+      };
+      return { clicks, dispatched };
     }
+
+    it("gives an ordinary click two seconds to find the button settled", async () => {
+      const fake = createFakePage();
+      const { clicks, dispatched } = withCloseButton(
+        fake,
+        (real) => real.click(),
+        async () => undefined,
+      );
+      const client = createClient(fake.page);
+      try {
+        await client.listEligibleOpportunities(config, {});
+        expect(clicks.length).toBeGreaterThan(0);
+        // Not forced: that skips the wait for the slide-in to end.
+        for (const options of clicks)
+          expect(options).toEqual({ timeout: 2_000 });
+        expect(dispatched).toEqual([]);
+      } finally {
+        await client.close();
+      }
+    });
+
+    it("sends the click straight to a button that is out of reach", async () => {
+      const fake = createFakePage();
+      const { clicks, dispatched } = withCloseButton(
+        fake,
+        () => Promise.reject(outside),
+        (real) => real.click(),
+      );
+      const info = vi.spyOn(console, "info").mockImplementation(() => {});
+      const client = createClient(fake.page);
+      try {
+        expect(
+          (await client.listEligibleOpportunities(config, {})).length,
+        ).toBeGreaterThan(0);
+        expect(dispatched).toEqual(clicks.map(() => "click"));
+        // Still waits for the panel to go before touching the next row.
+        expect(
+          info.mock.calls.filter(([, detail]) =>
+            String(detail).includes('"waitingFor":"panel-close"'),
+          ),
+        ).toHaveLength(clicks.length);
+      } finally {
+        info.mockRestore();
+        await client.close();
+      }
+    });
+
+    it("keeps the opportunity when the panel cannot be closed at all", async () => {
+      const fake = createFakePage();
+      withCloseButton(
+        fake,
+        () => Promise.reject(outside),
+        () => Promise.reject(new Error("locator.dispatchEvent: detached")),
+      );
+      const client = createClient(fake.page);
+      try {
+        expect(
+          (await client.listEligibleOpportunities(config, {})).length,
+        ).toBeGreaterThan(0);
+      } finally {
+        await client.close();
+      }
+    });
+
+    it("closes a panel that opened without its contents before going on", async () => {
+      const fake = createFakePage();
+      let now = 0;
+      const content = fake.page.content;
+      // Every panel comes up as some other company's.
+      fake.page.content = async () =>
+        (await content()).replace(
+          /<p class="(title|sub-title)">[^<]*<\/p>/gu,
+          '<p class="$1">OTRA EMPRESA</p>',
+        );
+      const client = createClient(fake.page, {
+        now: () => now,
+        sleep: async (ms: number) => {
+          now += ms;
+        },
+      });
+      try {
+        await client.listEligibleOpportunities(config, {});
+        const order = fake.clicks.flatMap((selector) =>
+          selector.includes("panel-header")
+            ? ["close"]
+            : selector.includes("cell-content")
+              ? ["open"]
+              : [],
+        );
+        expect(order.slice(0, 2)).toEqual(["open", "close"]);
+      } finally {
+        await client.close();
+      }
+    });
+
+    it("never dispatches a click the label guard refused", async () => {
+      const fake = createFakePage();
+      const { clicks, dispatched } = withCloseButton(
+        fake,
+        (real) => real.click(),
+        (real) => real.click(),
+      );
+      const wrapped = fake.page.locator;
+      fake.page.locator = (selector) =>
+        selector.includes("panel-header")
+          ? { ...wrapped(selector), textContent: async () => "Invertir" }
+          : wrapped(selector);
+      const client = createClient(fake.page);
+      await client.listEligibleOpportunities(config, {}).catch(() => undefined);
+      await client.close();
+      expect(clicks).toEqual([]);
+      expect(dispatched).toEqual([]);
+    });
+
+    it("still reports a session that expired while closing", async () => {
+      const fake = createFakePage();
+      withCloseButton(
+        fake,
+        () => Promise.reject(new SessionExpiredError()),
+        async () => undefined,
+      );
+      const client = createClient(fake.page);
+      try {
+        await expect(
+          client.listEligibleOpportunities(config, {}),
+        ).rejects.toBeInstanceOf(SessionExpiredError);
+      } finally {
+        await client.close();
+      }
+    });
   });
 
   // 2026-12-14: opening a panel began to put the auction's id in the address.
