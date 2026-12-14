@@ -379,6 +379,106 @@ describe("PrestamypeClient scan", () => {
     }
   });
 
+  // 2026-12-11: the server had revoked the session. The app paints the board,
+  // gets a 401 and then loads the login page, and a check that landed in
+  // between was reported as a changed page.
+  describe("when the app redirects to the login page while it is read", () => {
+    const LOGIN = "https://www.prestamype.com/iniciar-sesion";
+    const navigating = new Error(
+      "page.content: Unable to retrieve content because the page is navigating and changing the content.",
+    );
+
+    it.each([
+      ["the login page, half loaded", async () => "<html><body></body></html>"],
+      ["a navigation error", () => Promise.reject(navigating)],
+    ])("reports an expired session after reading %s", async (_name, read) => {
+      const fake = createFakePage();
+      fake.page.content = () => {
+        fake.setUrl(LOGIN);
+        return read();
+      };
+      const client = createClient(fake.page);
+      try {
+        await expect(
+          client.listEligibleOpportunities(config, {}),
+        ).rejects.toBeInstanceOf(SessionExpiredError);
+      } finally {
+        await client.close();
+      }
+    });
+
+    it("reports an expired session when the URL changes after the read", async () => {
+      const fake = createFakePage();
+      fake.page.content = async () => "<html><body></body></html>";
+      const client = createClient(fake.page, {
+        sleep: async () => {
+          fake.setUrl(LOGIN);
+        },
+      });
+      try {
+        await expect(
+          client.listEligibleOpportunities(config, {}),
+        ).rejects.toBeInstanceOf(SessionExpiredError);
+      } finally {
+        await client.close();
+      }
+    });
+
+    it("stops waiting for the table once the login page is up", async () => {
+      const fake = createFakePage();
+      fake.page.content = async () =>
+        '<div class="header_table">Inversionista</div>';
+      const sleep = vi.fn(async () => {
+        fake.setUrl(LOGIN);
+      });
+      const client = createClient(fake.page, { sleep });
+      try {
+        await expect(
+          client.listEligibleOpportunities(config, {}),
+        ).rejects.toBeInstanceOf(SessionExpiredError);
+        expect(sleep).toHaveBeenCalledOnce();
+      } finally {
+        await client.close();
+      }
+    });
+
+    it("goes on when a read collides with a navigation that stays in", async () => {
+      const fake = createFakePage();
+      const content = fake.page.content;
+      let reads = 0;
+      fake.page.content = () => {
+        reads += 1;
+        return reads === 1 || reads === 3
+          ? Promise.reject(navigating)
+          : content();
+      };
+      const client = createClient(fake.page);
+      try {
+        expect(
+          (await client.listEligibleOpportunities(config, {})).length,
+        ).toBeGreaterThan(0);
+      } finally {
+        await client.close();
+      }
+    });
+
+    it("still reports a changed page when it never shows the app", async () => {
+      const fake = createFakePage();
+      fake.page.content = async () => "<html><body>Otra cosa</body></html>";
+      const client = createClient(fake.page);
+      try {
+        await expect(
+          client.listEligibleOpportunities(config, {}),
+        ).rejects.toMatchObject({
+          name: "PageStructureError",
+          field: "authenticatedPage",
+        });
+      } finally {
+        await client.close();
+      }
+    });
+  });
+
   // 2026-12-03: a pop-up without a close control paused the monitor.
   describe("with a pop-up that has no recognisable close control", () => {
     function withPopUp(

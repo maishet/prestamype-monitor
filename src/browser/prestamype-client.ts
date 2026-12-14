@@ -117,6 +117,9 @@ const CLEANUP_BUDGET_MS = 3_000;
 /** A pop-up may render before its close control, or be on its way out. */
 const OVERLAY_GRACE_POLLS = 8;
 const OVERLAY_GRACE_POLL_MS = 250;
+/** How often a page that is neither the app nor the login is read again. */
+const AUTHENTICATION_POLLS = 12;
+const AUTHENTICATION_POLL_MS = 250;
 /** Chromium under @sparticuz ships as either of these. */
 const BROWSER_PROCESS = /chrom|headless_shell/iu;
 
@@ -1286,15 +1289,16 @@ export class PrestamypeClient implements OpportunitySource {
     for (;;) {
       const remaining = limit - this.now();
       if (remaining <= 0) return outOfBudget();
-      let html: string;
+      let html: string | null;
       try {
-        html = await this.withDeadline(page.content(), limit);
+        html = await this.readContent(page, limit);
       } catch (error) {
         if (!budgetOnly(error)) throw error;
         return outOfBudget();
       }
-      last = html;
-      if (ready(html)) {
+      this.assertNotLogin(page);
+      last = html ?? last;
+      if (html !== null && ready(html)) {
         console.info(
           "Ready",
           JSON.stringify({
@@ -1910,18 +1914,49 @@ export class PrestamypeClient implements OpportunitySource {
       )
     )
       throw new SessionChallengeError();
-    if (isLoginPath(new URL(page.url()))) throw new SessionExpiredError();
-    const path = new URL(page.url()).pathname;
-    if (!PROTECTED_PATHS.has(path))
-      throw new PageStructureError("MISSING_FIELD", "authenticatedPage");
-    const html = await this.withDeadline(page.content(), deadline);
-    if (
-      /class="[^"]*\brow_table\b|class="[^"]*\bheader_table\b|Inversionista/iu.test(
-        html,
+    // A session the server revoked still paints the app: its data calls then
+    // get a 401 and the app loads the login page. A read in between sees the
+    // old address with a half-loaded login, which on 2026-12-11 was reported as
+    // a changed page. So look at the address again after every read, and only
+    // blame the page once it has stayed unrecognisable for a while.
+    for (let poll = 0; ; poll += 1) {
+      this.assertNotLogin(page);
+      if (!PROTECTED_PATHS.has(new URL(page.url()).pathname))
+        throw new PageStructureError("MISSING_FIELD", "authenticatedPage");
+      const html = await this.readContent(page, deadline);
+      this.assertNotLogin(page);
+      if (
+        html !== null &&
+        /class="[^"]*\brow_table\b|class="[^"]*\bheader_table\b|Inversionista/iu.test(
+          html,
+        )
       )
-    )
-      return;
-    throw new PageStructureError("MISSING_FIELD", "authenticatedPage");
+        return;
+      if (poll >= AUTHENTICATION_POLLS)
+        throw new PageStructureError("MISSING_FIELD", "authenticatedPage");
+      await this.withDeadline(this.sleep(AUTHENTICATION_POLL_MS), deadline);
+    }
+  }
+
+  private assertNotLogin(page: PageLike): void {
+    if (isLoginPath(new URL(page.url()))) throw new SessionExpiredError();
+  }
+
+  /** The page's HTML, or null when it was navigating and had none to give. */
+  private async readContent(
+    page: PageLike,
+    deadline: number,
+  ): Promise<string | null> {
+    try {
+      return await this.withDeadline(page.content(), deadline);
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        /page is navigating and changing the content/iu.test(error.message)
+      )
+        return null;
+      throw error;
+    }
   }
 
   private recordRequest(
