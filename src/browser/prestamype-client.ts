@@ -46,6 +46,7 @@ import {
   type OpportunityPanel,
   type OpportunityRow,
 } from "./live-parsers.js";
+import { STILL_PAGE_SCRIPT } from "./still-page.js";
 import { load } from "cheerio";
 
 export const ORIGIN = "https://www.prestamype.com";
@@ -182,6 +183,7 @@ export interface PageLike {
   setDefaultNavigationTimeout(timeoutMs: number): void;
   setDefaultTimeout?(timeoutMs: number): void;
   on?(event: "dialog", handler: (dialog: DialogLike) => void): void;
+  addInitScript?(script: string): Promise<unknown>;
 }
 
 export interface DialogLike {
@@ -1881,6 +1883,7 @@ export class PrestamypeClient implements OpportunitySource {
       if (leave) console.info("Accepted beforeunload prompt");
       void (leave ? dialog.accept() : dialog.dismiss()).catch(() => undefined);
     });
+    await page.addInitScript?.(STILL_PAGE_SCRIPT);
     await page.route("**/*", async (route, request) => {
       const routeDeadline = this.now() + 12_000;
       const blocked = shouldBlockResource(
