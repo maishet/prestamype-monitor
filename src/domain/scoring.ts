@@ -89,7 +89,9 @@ export function scoreDebtorHistory(history: PaymentHistory | null): number {
 }
 
 export function scoreSupplierHistory(history: PaymentHistory | null): number {
-  if (history === null) return 3;
+  // A supplier with no auctions yet has nothing to judge: it scores like one
+  // whose history could not be read, not like one that never paid on time.
+  if (history === null || history.totalAuctions === 0) return 3;
 
   const onTime = onTimeRatio(history) * 14;
   const delay = inverseLinear(history.averageDelayDays, 30, 6);

@@ -102,6 +102,22 @@ describe("scoring components", () => {
     expect(scoreSupplierHistory(partial)).toBe(10);
   });
 
+  it("scores a supplier with no auctions like one whose history is unavailable", () => {
+    const newSupplier: PaymentHistory = {
+      totalAuctions: 0,
+      paidOnTime: 0,
+      paidLate: 0,
+      currentOnTime: 0,
+      overdue: 0,
+      averageDelayDays: null,
+      delinquencyPct: null,
+      historicalAmountCents: null,
+    };
+    expect(scoreSupplierHistory(newSupplier)).toBe(scoreSupplierHistory(null));
+    // Auctions on record and none paid on time is still a bad history.
+    expect(scoreSupplierHistory({ ...newSupplier, totalAuctions: 2 })).toBe(0);
+  });
+
   it("scores combined experience logarithmically and amount linearly", () => {
     expect(scoreExperience(null, null)).toBe(0);
     expect(scoreExperience(favorableHistory, null)).toBe(15);
