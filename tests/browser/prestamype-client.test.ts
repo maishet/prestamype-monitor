@@ -25,6 +25,7 @@ import {
 } from "../../src/browser/errors.js";
 import type { MonitorConfig } from "../../src/domain/types.js";
 import { runtimeErrorKind } from "../../src/runtime/errors.js";
+import { LIVE_SELECTORS } from "../../src/browser/live-parsers.js";
 
 const fixture = (name: string): string =>
   readFileSync(resolve("tests/fixtures/live", name), "utf8");
@@ -71,6 +72,18 @@ function panelFor(row: { commercialName: string; legalName: string }): string {
   );
 }
 
+/** Page two of the captured portfolio: its last two holdings, one party. */
+const PORTFOLIO_PAGE_2 = (() => {
+  const $ = load(PORTFOLIO);
+  const rows = $("table.table tr:has([data-name])");
+  rows.slice(2).remove();
+  rows.find("p.title, p.subtitle").text("EMPRESA DE LA PAGINA DOS S.A.C.");
+  rows.find(".state-badge-label").text("Por cobrar");
+  rows.find(".collection-stage-badge-label").remove();
+  $(".pager").attr({ from: "11", to: "12" });
+  return $.html();
+})();
+
 /** A capture taken with the slide-over open, as the board shows it closed. */
 function withoutPanel(html: string): string {
   if (!html.includes('class="panel-main"')) return html;
@@ -112,6 +125,7 @@ function createFakePage(options: FakePageOptions = {}) {
         else if (selector.includes("Deudor")) setHtml(DEUDOR);
         else if (selector.includes("Proveedor")) setHtml(PROVEEDOR);
         else if (selector.includes("icon-close")) setHtml(table);
+        else if (selector.includes("next-button")) setHtml(PORTFOLIO_PAGE_2);
       },
       async isVisible() {
         if (
@@ -122,7 +136,8 @@ function createFakePage(options: FakePageOptions = {}) {
         )
           return false;
         if (selector.includes("captcha")) return false;
-        if (selector.includes("next-button")) return false;
+        if (selector.includes("next-button"))
+          return url.includes("mis-inversiones");
         if (selector.includes("panel-main"))
           return current.includes('class="panel-main"');
         return true;
@@ -1016,7 +1031,7 @@ describe("PrestamypeClient scan", () => {
     await client.listEligibleOpportunities(config, {});
     await client.close();
     const rowClicks = fake.clicks.filter((selector) =>
-      selector.includes("row_table"),
+      selector.includes(LIVE_SELECTORS.dataRow),
     );
     expect(rowClicks.length).toBeGreaterThan(0);
     for (const selector of rowClicks) {
@@ -1192,7 +1207,9 @@ describe("PrestamypeClient scan", () => {
     const opportunities = await client.listEligibleOpportunities(config, known);
     await client.close();
     expect(opportunities).toEqual([]);
-    expect(fake.clicks.filter((s) => s.includes("row_table"))).toEqual([]);
+    expect(
+      fake.clicks.filter((s) => s.includes(LIVE_SELECTORS.dataRow)),
+    ).toEqual([]);
   });
 
   it("skips on the next scan exactly what this scan stores", async () => {
@@ -1220,7 +1237,9 @@ describe("PrestamypeClient scan", () => {
     const again = await second.listEligibleOpportunities(config, known);
     await second.close();
     expect(again).toEqual([]);
-    expect(fake.clicks.filter((s) => s.includes("row_table"))).toEqual([]);
+    expect(
+      fake.clicks.filter((s) => s.includes(LIVE_SELECTORS.dataRow)),
+    ).toEqual([]);
   });
 
   it("walks the board's new neo-pagination to the next page", async () => {
@@ -1488,9 +1507,7 @@ describe("PrestamypeClient scan", () => {
         locator: (nested: string) =>
           wrap(inner.locator!(nested), `${path} ${nested}`),
         async textContent(options?: { timeout?: number }) {
-          const row = /row_table--clickable >> nth=(\d+) td >> nth=4$/u.exec(
-            path,
-          );
+          const row = /nth-child\(5\)\) >> nth=(\d+) td >> nth=4$/u.exec(path);
           if (row !== null && Number(row[1]) >= 3)
             throw Object.assign(
               new Error("locator.textContent: Timeout 2000ms exceeded."),
@@ -1753,7 +1770,9 @@ describe("PrestamypeClient scan", () => {
     const opportunities = await client.listEligibleOpportunities(config, known);
     await client.close();
     expect(opportunities.length).toBeGreaterThan(0);
-    expect(fake.clicks.some((s) => s.includes("row_table"))).toBe(true);
+    expect(fake.clicks.some((s) => s.includes(LIVE_SELECTORS.dataRow))).toBe(
+      true,
+    );
   });
 
   it("waits for this row's panel instead of reading the one still closing", async () => {
@@ -1880,7 +1899,9 @@ describe("PrestamypeClient scan", () => {
     // Age alone used to reopen the panel. Nothing the panel holds can move
     // without the table moving too, so the clock was buying nothing.
     expect(opportunities).toEqual([]);
-    expect(fake.clicks.filter((s) => s.includes("row_table"))).toEqual([]);
+    expect(
+      fake.clicks.filter((s) => s.includes(LIVE_SELECTORS.dataRow)),
+    ).toEqual([]);
   });
 
   it("never reopens a row that already sent its one alert", async () => {
@@ -1903,7 +1924,9 @@ describe("PrestamypeClient scan", () => {
     const opportunities = await client.listEligibleOpportunities(config, known);
     await client.close();
     expect(opportunities).toEqual([]);
-    expect(fake.clicks.filter((s) => s.includes("row_table"))).toEqual([]);
+    expect(
+      fake.clicks.filter((s) => s.includes(LIVE_SELECTORS.dataRow)),
+    ).toEqual([]);
   });
 
   it("leaves an alerted row shut even when its funding moves", async () => {
@@ -2004,6 +2027,62 @@ describe("PrestamypeClient portfolio", () => {
     );
     expect(portfolio.exposureByParty["HAUG S A"]).toBeUndefined();
     expect(portfolio.activeTotalCents).toBeGreaterThan(0);
+  });
+});
+
+describe("PrestamypeClient portfolio beyond its first page", () => {
+  // 2026-12-28: 13 holdings on two pages, and only the first ten were read.
+  const portfolioOf = async (html?: (current: string) => string) => {
+    const fake = createFakePage();
+    const content = fake.page.content;
+    if (html !== undefined)
+      fake.page.content = async () => html(await content());
+    let clock = 0;
+    const client = createClient(fake.page, {
+      now: () => clock,
+      sleep: async (milliseconds: number) => {
+        clock += milliseconds;
+      },
+      deadlineMs: 60_000,
+    });
+    client.beginScan();
+    try {
+      return await client.getPortfolio();
+    } finally {
+      await client.close();
+    }
+  };
+
+  it("adds up the holdings on the second page", async () => {
+    const { exposureByParty } = await portfolioOf();
+    expect(exposureByParty["EMPRESA DE LA PAGINA DOS SAC"]).toBeGreaterThan(0);
+  });
+
+  it("waits for a pager that renders after the rows", async () => {
+    let reads = 0;
+    const { exposureByParty } = await portfolioOf((html) => {
+      reads += 1;
+      return reads > 5 ? html : html.replace('class="pager"', 'class="later"');
+    });
+    expect(exposureByParty["EMPRESA DE LA PAGINA DOS SAC"]).toBeGreaterThan(0);
+  });
+
+  it("fails rather than report a partial portfolio as the whole", async () => {
+    const fake = createFakePage();
+    const locator = fake.page.locator;
+    fake.page.locator = (selector) =>
+      selector.includes("next-button")
+        ? { ...locator(selector), isVisible: async () => false }
+        : locator(selector);
+    const client = createClient(fake.page);
+    client.beginScan();
+    try {
+      await expect(client.getPortfolio()).rejects.toThrow(
+        "A further page of rows could not be opened",
+      );
+    } finally {
+      await client.close();
+    }
   });
 });
 
@@ -2170,6 +2249,83 @@ describe("PrestamypeClient failure handling", () => {
         {},
       );
       expect(navigations).toBe(2);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("reports a changed page when the pager counts auctions but no row is readable", async () => {
+    // 2026-12-23: 94 auctions on the pager, none recognised, and 542 scans in
+    // a row reported it as a slow load.
+    const unreadable = fixture(
+      "opportunities-table-sin-clickable.html",
+    ).replace(/<(\/?)td\b/gu, "<$1th");
+    const fake = createFakePage({ html: () => unreadable });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    let clock = 0;
+    const client = createClient(fake.page, {
+      now: () => clock,
+      sleep: async () => {
+        clock += 250;
+      },
+      deadlineMs: 60_000,
+    });
+    client.beginScan();
+    try {
+      await expect(
+        client.listEligibleOpportunities(config, {}),
+      ).rejects.toMatchObject({
+        name: "PageStructureError",
+        field: "opportunitiesTable.rows",
+      });
+      expect(warn).toHaveBeenCalledWith(
+        "Wait budget ran out",
+        expect.stringContaining('"listed":94'),
+      );
+    } finally {
+      await client.close();
+      warn.mockRestore();
+    }
+  });
+
+  it("waits for a closing panel's backdrop before clicking the next row", async () => {
+    // 2026-12-28: the panel's content went first and its backdrop a moment
+    // later, so the next row's click landed on the backdrop and that auction
+    // was skipped.
+    let backdropReads = 0;
+    let clicksOnBackdrop = 0;
+    const fake = createFakePage({
+      onClick: (selector) => {
+        if (selector.includes("icon-close")) backdropReads = 3;
+        else if (selector.includes("cell-content") && backdropReads > 0)
+          clicksOnBackdrop += 1;
+      },
+    });
+    const content = fake.page.content;
+    fake.page.content = async () => {
+      const html = await content();
+      if (backdropReads === 0) return html;
+      backdropReads -= 1;
+      return html.replace(
+        "</body>",
+        '<div class="container-panel"></div></body>',
+      );
+    };
+    const client = createClient(fake.page, { sleep: async () => undefined });
+    client.beginScan();
+    try {
+      await client.listEligibleOpportunities(
+        {
+          ...config,
+          minimumAnnualReturnPct: 1,
+          minimumProtectedAnnualReturnPct: 1,
+        },
+        {},
+      );
+      expect(
+        fake.clicks.filter((s) => s.includes("icon-close")).length,
+      ).toBeGreaterThan(1);
+      expect(clicksOnBackdrop).toBe(0);
     } finally {
       await client.close();
     }

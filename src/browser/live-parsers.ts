@@ -16,7 +16,12 @@ export const PORTFOLIO_URL = `${PRESTAMYPE_ORIGIN}/app/inversionista/mis-inversi
 
 export const LIVE_SELECTORS = {
   opportunitiesTable: "table.table",
-  dataRow: "tr.row_table--clickable",
+  /**
+   * A row is whatever has a data row's cells, not a class. On 2026-12-23 a new
+   * frontend build dropped row_table--clickable and every scan read zero rows
+   * for five days. Section headings and the loading row have one or two cells.
+   */
+  dataRow: "table.table tr:has(> td:nth-child(5))",
   loadingRow: "tr.row_table--loading",
   clientCell: ".cell-content.client",
   clientName: ".label",
@@ -31,6 +36,7 @@ export const LIVE_SELECTORS = {
   neoPager: "neo-pagination",
   neoPagerNext: 'neo-pagination button[aria-label="Página siguiente"]',
   panel: ".container-panel .panel-main",
+  panelBackdrop: ".container-panel",
   panelTitle: "h3.panel-title",
   panelTab: ".tabs-container .tab-item",
   panelTabLabel: ".tab-label",
@@ -142,8 +148,34 @@ export interface PagerInfo {
 
 // ---------------------------------------------------------------- primitives
 
+/** Elements that share a line with their neighbours; any other breaks it. */
+const INLINE_ELEMENTS = new Set([
+  "a",
+  "b",
+  "em",
+  "i",
+  "small",
+  "span",
+  "strong",
+]);
+
+/**
+ * Text as a reader sees it, with neighbouring blocks kept apart.
+ *
+ * Cheerio joins them, which only worked while the site's HTML had whitespace
+ * between its elements. The build of 2026-12-23 has none, and an amount next
+ * to its funded share read as "$100,000.0070.65%".
+ */
 function text(node: Cheerio<AnyNode>): string {
-  return node.text().replace(/\s+/gu, " ").trim();
+  const read = (current: AnyNode): string => {
+    if (current.type === "text") return current.data;
+    if (!("children" in current)) return "";
+    const inner = current.children.map(read).join("");
+    return current.type === "tag" && !INLINE_ELEMENTS.has(current.name)
+      ? ` ${inner} `
+      : inner;
+  };
+  return node.toArray().map(read).join("").replace(/\s+/gu, " ").trim();
 }
 
 function requireText(node: Cheerio<AnyNode>, field: string): string {
@@ -313,6 +345,8 @@ export interface OpportunityTableState {
   readonly tables: number;
   readonly dataRows: number;
   readonly loadingRows: number;
+  /** Auctions the pager says exist; null when it shows no usable count. */
+  readonly listed: number | null;
 }
 
 /** Counts only: enough to tell a board that never rendered from a changed one. */
@@ -322,6 +356,7 @@ export function describeOpportunityTable(html: string): OpportunityTableState {
     tables: $(LIVE_SELECTORS.opportunitiesTable).length,
     dataRows: $(LIVE_SELECTORS.dataRow).length,
     loadingRows: $(LIVE_SELECTORS.loadingRow).length,
+    listed: parsePager($)?.total ?? null,
   };
 }
 
@@ -503,6 +538,11 @@ function parseRemainingDays(raw: string): number | null {
 }
 
 // ------------------------------------------------------------------- panel
+
+/** True once nothing of the slide-over is left to take a click. */
+export function isPanelGone(html: string): boolean {
+  return load(html)(LIVE_SELECTORS.panelBackdrop).length === 0;
+}
 
 export function isPanelOpen(html: string): boolean {
   return load(html)(LIVE_SELECTORS.panel).length > 0;

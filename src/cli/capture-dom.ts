@@ -82,7 +82,7 @@ const PASSES: Readonly<Record<string, readonly CaptureStep[]>> = {
 
 function structuralSummary(html: string): string {
   const count = (pattern: RegExp): number => html.match(pattern)?.length ?? 0;
-  const dataRows = count(/class="row_table row_table--clickable"/g);
+  const dataRows = count(/<tr class="row_table(?![^"]*--loading)/g);
   const loading = count(/row_table--loading/g);
   return [
     `${(html.length / 1024).toFixed(0)} KB`,

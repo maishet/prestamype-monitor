@@ -94,6 +94,35 @@ describe("opportunities table without the investment-type column", () => {
   });
 });
 
+describe("opportunities table without its clickable class", () => {
+  // Live board since 2026-12-23: a new frontend build dropped
+  // row_table--clickable, so every scan for five days counted zero rows on a
+  // board that listed 94 auctions.
+  const html = fixture("opportunities-table-sin-clickable.html");
+
+  it("reads every auction and leaves the section headings out", () => {
+    expect(html).not.toContain("row_table--clickable");
+    expect(isOpportunityTableReady(html)).toBe(true);
+    const rows = parseOpportunityRows(html);
+    expect(rows).toHaveLength(10);
+    expect(rows[0]).toMatchObject({
+      commercialName: "LA JOYA COMERCIAL S.A.C.",
+      risk: "B",
+      currency: "USD",
+      totalAmountCents: 10_000_000,
+      annualReturnPct: 11.09,
+      fundedPct: 70.65,
+      estimatedPaymentAt: "2027-01-25",
+      daysToPayment: 28,
+    });
+  });
+
+  it("does not depend on any class of the row itself", () => {
+    const page = html.replace(/<tr class="[^"]*"/gu, "<tr");
+    expect(parseOpportunityRows(page)).toHaveLength(10);
+  });
+});
+
 describe("opportunities table", () => {
   const html = fixture("opportunities-table.html");
 

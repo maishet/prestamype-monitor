@@ -33,6 +33,7 @@ import {
   describeOpportunityTable,
   isOpportunityTableLoading,
   isOpportunityTableReady,
+  isPanelGone,
   isPanelOpen,
   panelBelongsToRow,
   panelCompanyName,
@@ -90,6 +91,8 @@ const PROHIBITED_ACTION =
 const LETTER_RISKS: readonly RiskGrade[] = ["A+", "A", "B", "C", "D", "E"];
 const ACTIVE_PORTFOLIO_STATES = /por cobrar|en proceso/iu;
 const MAX_PAGES = 5;
+/** Holdings on a full portfolio page; fewer means there is no second one. */
+const PORTFOLIO_PAGE_ROWS = 10;
 /**
  * Read in the board's own order, the best returns can sit on any page and no
  * cutoff ends the walk early: on 2026-12-01 the board held ~65 auctions and
@@ -450,6 +453,17 @@ export class PrestamypeClient implements OpportunitySource {
       // Failing costs this one scan, and the next tick is three minutes away.
       if (!(await this.waitForRows(page, deadline)))
         throw new Error("The portfolio table did not render");
+      // The pager renders after the rows. Read before it, a full first page
+      // passes for the whole portfolio: on 2026-12-28, 10 holdings out of 13.
+      const firstPage = await this.withDeadline(page.content(), deadline);
+      if (parsePortfolioRows(firstPage).length >= PORTFOLIO_PAGE_ROWS)
+        await this.waitForContent(
+          page,
+          "portfolio-pager",
+          (html) => parsePager(load(html)) !== null,
+          deadline,
+          8_000,
+        );
 
       const exposureByParty: Record<string, number> = {};
       const collectionConflicts: CollectionConflict[] = [];
@@ -1382,6 +1396,14 @@ export class PrestamypeClient implements OpportunitySource {
     const state = describeOpportunityTable(html);
     if (state.dataRows > 0 && state.loadingRows === 0)
       return new PageStructureError("MISSING_FIELD", "opportunitiesTable");
+    // The pager only counts auctions once they have arrived, so a settled board
+    // that lists some and shows none we recognise has changed its rows.
+    if (
+      state.dataRows === 0 &&
+      state.loadingRows === 0 &&
+      (state.listed ?? 0) > 0
+    )
+      return new PageStructureError("MISSING_FIELD", "opportunitiesTable.rows");
     return unrendered;
   }
 
@@ -1608,11 +1630,12 @@ export class PrestamypeClient implements OpportunitySource {
         }
         // The slide-over animates out. Clicking the next row while it is still
         // there lands on its overlay, and its content still parses as a panel.
+        // The backdrop outlives the content, so wait for that one.
         if (
           (await this.waitForContent(
             page,
             "panel-close",
-            (html) => !isPanelOpen(html),
+            isPanelGone,
             deadline,
             3_000,
           )) === null
@@ -1656,9 +1679,12 @@ export class PrestamypeClient implements OpportunitySource {
     const next = page.locator(
       $(LIVE_SELECTORS.neoPager).length > 0
         ? LIVE_SELECTORS.neoPagerNext
-        : ".pagination-content .next-button button",
+        : ".pager .next-button button",
     );
-    if (!(await this.withDeadline(next.isVisible(), deadline))) return false;
+    if (!(await this.withDeadline(next.isVisible(), deadline))) {
+      if (partialOk) return false;
+      throw new Error("A further page of rows could not be opened");
+    }
     try {
       // The neo button never settled as "stable" for Playwright's actionability
       // check on the live board and timed out three scans in a row; the sort
