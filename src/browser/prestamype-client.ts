@@ -125,6 +125,13 @@ const PANEL_CLOSE_TIMEOUT_MS = 2_000;
 const CLEANUP_BUDGET_MS = 3_000;
 /** How long reading or storing a renewed session may hold the scan up. */
 const SESSION_RENEWAL_BUDGET_MS = 2_000;
+/** A token this close to its expiry is renewed by the next navigation. */
+const SESSION_RENEWAL_MARGIN_MS = 60_000;
+/** A navigation that renews the session: cutting it short can lose it. */
+const RENEWAL_NAVIGATION_TIMEOUT_MS = 30_000;
+/** After that, how often and how long a late answer is still waited for. */
+const RENEWAL_WAIT_POLLS = 30;
+const RENEWAL_WAIT_POLL_MS = 500;
 /** httpOnly cookies that carry the session; a renewal replaces both. */
 const SESSION_COOKIES = ["jwt_main", "refresh_token"] as const;
 /** A pop-up may render before its close control, or be on its way out. */
@@ -170,7 +177,7 @@ export interface LocatorLike {
 export interface PageLike {
   goto(
     url: string,
-    options?: { waitUntil?: "load" | "domcontentloaded" },
+    options?: { waitUntil?: "load" | "domcontentloaded"; timeout?: number },
   ): Promise<{ status(): number } | null>;
   close?(): Promise<void>;
   url(): string;
@@ -1972,13 +1979,23 @@ export class PrestamypeClient implements OpportunitySource {
     // The SPA renders after DOMContentLoaded and every caller waits for its own
     // content. Waiting for `load` as well made a slow third-party resource
     // burn the whole 12 s navigation budget before the table could appear.
-    const options = { waitUntil: "domcontentloaded" } as const;
+    const renewing =
+      this.options.onSessionRenewed !== undefined &&
+      renewalDue(this.sessionTokens, this.now());
+    const options = {
+      waitUntil: "domcontentloaded",
+      ...(renewing ? { timeout: RENEWAL_NAVIGATION_TIMEOUT_MS } : {}),
+    } as const;
     let response: Awaited<ReturnType<PageLike["goto"]>>;
     try {
       response = await this.withDeadline(
         page.goto(url.href, options),
         deadline,
       );
+    } catch (error) {
+      if (renewing && error instanceof Error && error.name === "TimeoutError")
+        await this.awaitLateRenewal(deadline);
+      throw error;
     } finally {
       // The site may renew the session on the document request itself.
       await this.keepRenewedSession();
@@ -2083,6 +2100,37 @@ export class PrestamypeClient implements OpportunitySource {
         }),
       );
     }
+  }
+
+  /**
+   * Waits for the session a timed-out navigation may still bring.
+   *
+   * The timeout only stops our waiting: the browser keeps loading, and the
+   * site may already have spent the one-time refresh token. On 2026-12-28 the
+   * browser was closed at that point, the new session was lost and the next
+   * scan found the stored one rejected.
+   */
+  private async awaitLateRenewal(deadline: number): Promise<void> {
+    const started = this.now();
+    const before = this.sessionTokens;
+    for (
+      let poll = 0;
+      this.sessionTokens === before &&
+      poll < RENEWAL_WAIT_POLLS &&
+      !this.closed &&
+      this.now() + RENEWAL_WAIT_POLL_MS < deadline;
+      poll += 1
+    ) {
+      await this.sleep(RENEWAL_WAIT_POLL_MS);
+      await this.keepRenewedSession();
+    }
+    console.warn(
+      "Navigation timed out while the session was due for renewal",
+      JSON.stringify({
+        renewed: this.sessionTokens !== before,
+        waitedMs: this.now() - started,
+      }),
+    );
   }
 
   private assertNotLogin(page: PageLike): void {
@@ -2331,6 +2379,21 @@ function sessionTokens(
     (name) => cookies.find((cookie) => cookie.name === name)?.value ?? "",
   );
   return values.includes("") ? null : JSON.stringify(values);
+}
+
+/** Whether the access token is spent; one that cannot be read counts as such. */
+function renewalDue(tokens: string | null, now: number): boolean {
+  if (tokens === null) return false;
+  try {
+    const [jwt] = JSON.parse(tokens) as [string];
+    const payload = Buffer.from(jwt.split(".")[1] ?? "", "base64url");
+    const { exp } = JSON.parse(payload.toString("utf8")) as { exp?: unknown };
+    return (
+      typeof exp !== "number" || exp * 1_000 <= now + SESSION_RENEWAL_MARGIN_MS
+    );
+  } catch {
+    return true;
+  }
 }
 
 function isLoginPath(url: URL): boolean {

@@ -67,6 +67,13 @@ expirada ni completar MFA: en ese caso se debe ejecutar `npm run auth:capture`,
 volver a iniciar sesión y después usar `/recuperar`. Las pausas de coste o
 límite de solicitudes permanecen bloqueadas y requieren revisión explícita.
 
+Prestamype renueva la sesión cada 15 minutos con un token de un solo uso. Cuando
+toca renovarla, la navegación dispone de 30 s (12 s en el resto) y, si aun así
+vence, se espera la sesión nueva hasta 15 s más antes de cerrar el navegador. El
+log `Navigation timed out while the session was due for renewal` indica si llegó
+(`renewed`). Con `renewed: false` es probable que el siguiente escaneo pause el
+monitor por `SessionExpiredError` y haya que repetir `npm run auth:capture`.
+
 ## Diagnóstico AWS
 
 Resumen de los escaneos, una línea por cada uno, en hora de Lima:

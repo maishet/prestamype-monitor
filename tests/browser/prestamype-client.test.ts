@@ -709,6 +709,10 @@ describe("PrestamypeClient scan", () => {
       cookies: () => Array<{ name: string; value: string }>,
       onSessionRenewed: (state: object) => Promise<void>,
       page = createFakePage().page,
+      stored: {
+        jwt?: string;
+        sleep?: (milliseconds: number) => Promise<void>;
+      } = {},
     ) {
       return new PrestamypeClient({
         launcher: {
@@ -722,11 +726,14 @@ describe("PrestamypeClient scan", () => {
           }),
         },
         storageState: {
-          cookies: [cookie("jwt_main", "old"), cookie("refresh_token", "old")],
+          cookies: [
+            cookie("jwt_main", stored.jwt ?? "old"),
+            cookie("refresh_token", "old"),
+          ],
           origins,
         },
         deadlineMs: 60_000,
-        sleep: async () => undefined,
+        sleep: stored.sleep ?? (async () => undefined),
         onSessionRenewed,
       });
     }
@@ -783,6 +790,103 @@ describe("PrestamypeClient scan", () => {
       expect(renewed).toHaveBeenCalledOnce();
       await client.close();
     });
+
+    const jwt = (expiresInMs: number) =>
+      [
+        "header",
+        Buffer.from(
+          JSON.stringify({
+            exp: Math.floor((Date.now() + expiresInMs) / 1000),
+          }),
+        ).toString("base64url"),
+        "signature",
+      ].join(".");
+    const timeout = () =>
+      Object.assign(new Error("page.goto: Timeout exceeded."), {
+        name: "TimeoutError",
+      });
+
+    // 2026-12-28 17:48: the site answered after the navigation had timed out.
+    // The new session was dropped and the stored one was already spent.
+    it("waits for a renewal that arrives after the navigation timed out", async () => {
+      let value = jwt(-60_000);
+      let sleeps = 0;
+      const fake = createFakePage();
+      fake.page.goto = async () => {
+        throw timeout();
+      };
+      const renewed = vi.fn(async () => undefined);
+      const client = renewingClient(
+        () => [cookie("jwt_main", value), cookie("refresh_token", "old")],
+        renewed,
+        fake.page,
+        {
+          jwt: value,
+          sleep: async () => {
+            sleeps += 1;
+            if (sleeps === 3) value = jwt(900_000);
+          },
+        },
+      );
+      await expect(
+        client.listEligibleOpportunities(config, {}),
+      ).rejects.toThrow("Timeout exceeded");
+      expect(renewed).toHaveBeenCalledOnce();
+      expect(sleeps).toBe(3);
+      await client.close();
+    });
+
+    it("gives up waiting for a renewal that never arrives", async () => {
+      const value = jwt(-60_000);
+      const sleep = vi.fn(async () => undefined);
+      const fake = createFakePage();
+      fake.page.goto = async () => {
+        throw timeout();
+      };
+      const renewed = vi.fn(async () => undefined);
+      const client = renewingClient(
+        () => [cookie("jwt_main", value), cookie("refresh_token", "old")],
+        renewed,
+        fake.page,
+        { jwt: value, sleep },
+      );
+      await expect(
+        client.listEligibleOpportunities(config, {}),
+      ).rejects.toThrow("Timeout exceeded");
+      expect(sleep).toHaveBeenCalledTimes(30);
+      expect(renewed).not.toHaveBeenCalled();
+      await client.close();
+    });
+
+    it.each([
+      ["has expired", -60_000, 30_000],
+      ["is about to expire", 30_000, 30_000],
+      ["is still valid", 600_000, undefined],
+    ])(
+      "gives the navigation the right time when the token %s",
+      async (_name, expiresInMs, expected) => {
+        const value = jwt(expiresInMs);
+        const sleep = vi.fn(async () => undefined);
+        const fake = createFakePage();
+        const goto = vi.fn<typeof fake.page.goto>(async () => {
+          throw timeout();
+        });
+        fake.page.goto = goto;
+        const client = renewingClient(
+          () => [cookie("jwt_main", value), cookie("refresh_token", "old")],
+          async () => undefined,
+          fake.page,
+          { jwt: value, sleep },
+        );
+        await expect(
+          client.listEligibleOpportunities(config, {}),
+        ).rejects.toThrow("Timeout exceeded");
+        expect(goto.mock.calls[0]?.[1]?.timeout).toBe(expected);
+        // With a valid token there is no renewal to wait for.
+        if (expected === undefined) expect(sleep).not.toHaveBeenCalled();
+        await client.close();
+      },
+    );
 
     it.each([
       [
