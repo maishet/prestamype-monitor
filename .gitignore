@@ -11,3 +11,5 @@ coverage/
 *credentials*.json
 .superpowers/
 captures/
+.DS_Store
+bun.lock
